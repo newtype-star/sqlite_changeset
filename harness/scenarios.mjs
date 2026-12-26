@@ -1,0 +1,408 @@
+import assert from 'node:assert/strict'
+import {
+  apply, capture, changed, database, hex, list, pick, quote, random, record,
+  replay, sameBytes, scenario, snapshot, state, transaction, value
+} from './sqlite.mjs'
+import { boundaries, fixedPairs } from './boundaries.mjs'
+
+const insert = (name, row) => `INSERT INTO ${name} VALUES(${row});`
+const remove = (name, key) => `DELETE FROM ${name} WHERE ${key};`
+const update = (name, key, values) => `UPDATE ${name} SET ${values} WHERE ${key};`
+
+function triggered(rng) {
+  const id = hex(rng, 8)
+  const [added, edited, deleted] = list(3, j => [`'${id}-${j}'`, value(rng), value(rng)])
+  const seed = ([k, v, w]) => insert('src', [k, v, w]) + insert('dest', [k, w, v])
+  const edit = v => update('src', 'k=' + edited[0], 'v=' + v)
+  return {
+    setup: 'CREATE TABLE src(k PRIMARY KEY, v, w); CREATE TABLE dest(k PRIMARY KEY, v, w);' +
+      seed(edited) + seed(deleted),
+    triggers: `
+      CREATE TRIGGER log_i AFTER INSERT ON src BEGIN
+        INSERT INTO dest VALUES(new.k, new.w, new.v);
+      END;
+      CREATE TRIGGER log_u AFTER UPDATE ON src BEGIN
+        UPDATE dest SET w=new.v WHERE k=old.k;
+      END;
+      CREATE TRIGGER log_d AFTER DELETE ON src BEGIN
+        DELETE FROM dest WHERE k = old.k;
+      END;`,
+    forward: insert('src', added) + edit(changed(rng, edited[1])) + remove('src', 'k=' + deleted[0]),
+    reverse: remove('src', 'k=' + added[0]) + edit(edited[1]) + insert('src', deleted),
+    tables: 2, indirect: 3, inserts: 2, updates: 2, deletes: 2,
+    dropped: 6, width: 3, composite: false
+  }
+}
+
+function sample(index, rng) {
+  const stratum = index % 24
+  if (stratum === 5) return triggered(rng)
+  const tables = stratum === 4 ? 3 : 1 + rng(2)
+  const plan = {
+    tables, setup: '', forward: '', reverse: '', inserts: 0, updates: 0,
+    deletes: 0, dropped: 0, indirect: 0, width: 0, composite: false
+  }
+  for (let i = 0; i < tables; i++) {
+    const wide = i === 0 && stratum < 4
+    const width = wide ? [127, 128, 256, 257 + rng(24)][stratum] : 4 + rng(9)
+    const columns = list(width, j => 'c' + j)
+    const name = quote(i === 0 && stratum === 6 ? '' :
+      (stratum === 7 ? '表"🦊'.repeat(32) : 't') + i + hex(rng, 5))
+    const composite = wide || stratum === 8 || rng(3) !== 0
+    const keys = composite ? [width - 1, 0, 1 + rng(width - 2)] : [rng(width)]
+    const fields = columns.map((_, j) => j).filter(j => !keys.includes(j))
+    const storage = composite || rng(2) ? ' WITHOUT ROWID' : ''
+    plan.setup += `CREATE TABLE ${name}(${columns}, PRIMARY KEY(${keys.map(k => columns[k])}))${storage};`
+    plan.width = Math.max(plan.width, width)
+    plan.composite ||= composite
+    const rows = wide ? 3 : 1 + rng(5)
+    for (let j = 0; j < rows; j++) {
+      // One edit per key. The wide-table stratum always includes all three
+      // operations and a compact P DELETE with non-contiguous keys.
+      const op = wide ? j : rng(3)
+      const row = columns.map(() => wide ? String(rng(10)) : value(rng))
+      row[keys[0]] = `'${j}-${hex(rng, 6)}'`
+      if (composite) {
+        row[keys[1]] = pick(rng, ['-9223372036854775808', '9223372036854775807', '9007199254740993'])
+        row[keys[2]] = pick(rng, ['-1.25', '0.0', `x'${hex(rng, 7)}'`])
+      }
+      const where = keys.map(k => columns[k] + '=' + row[k]).join(' AND ')
+      if (op !== 0) plan.setup += insert(name, row)
+      if (op === 0) {
+        plan.forward += insert(name, row)
+        plan.reverse += remove(name, where)
+        plan.inserts++
+      } else if (op === 1) {
+        const mask = fields.filter(() => rng(wide ? 16 : 3) === 0)
+        if (!mask.length) mask.push(pick(rng, fields))
+        plan.forward += update(name, where, mask.map(k => columns[k] + '=' + changed(rng, row[k])))
+        plan.reverse += update(name, where, mask.map(k => columns[k] + '=' + row[k]))
+        plan.dropped += mask.length
+        plan.updates++
+      } else {
+        plan.forward += remove(name, where)
+        plan.reverse += insert(name, row)
+        plan.dropped += fields.length
+        plan.deletes++
+      }
+    }
+  }
+  return plan
+}
+
+function checkPair(api, pair, expected) {
+  const t = api.codec(pair.t.slice(), false)
+  const p = api.codec(pair.p.slice(), true)
+  sameBytes(t.round, pair.t, 'T roundtrip')
+  sameBytes(t.patch, pair.p, 'T → P')
+  sameBytes(p.round, pair.p, 'P roundtrip')
+  sameBytes(p.patch, pair.p, 'P output')
+  assert.equal(p.inverse.length, 0)
+  if (pair.inverse) sameBytes(t.inverse, pair.inverse, 'reverse SQL session')
+  for (const result of [t, p]) {
+    assert.equal(result.patchBytes, pair.p.length)
+    if (expected) {
+      assert.equal(result.changes, expected.inserts + expected.updates + expected.deletes)
+      assert.equal(result.tables, expected.tables)
+      assert.equal(result.indirect, expected.indirect)
+    }
+  }
+  if (expected) assert.equal(t.dropped, expected.dropped)
+  assert.equal(p.dropped, 0)
+  return t
+}
+
+function verifyDiff(api, plan) {
+  const pair = record(plan)
+  const result = checkPair(api, pair, plan)
+  replay(pair.setup, result.round, pair.after, { before: pair.before, inverse: result.inverse })
+  replay(pair.setup, result.patch, pair.after)
+  return pair.t
+}
+
+export function fixtures() {
+  const plans = [1, 3, 4, 5, 6, 7, 8].map(i => sample(i, random(39, i)))
+  const pairs = [...plans.map(record), ...fixedPairs()]
+  return [new Uint8Array(), ...pairs.flatMap(({ t, p }) => [t, p])]
+}
+
+export function diff(api, cases = 3000, seed = 39) {
+  const distinct = new Set()
+  const stats = {
+    cases, seed, inserts: 0, updates: 0, deletes: 0, indirect: 0,
+    composite: 0, multiTable: 0, width128: 0, width256: 0
+  }
+  for (let i = 0; i < cases; i++) {
+    scenario('diff', seed, cases, i + 1, () => {
+      const plan = sample(i, random(seed, i))
+      const source = verifyDiff(api, plan)
+      assert(source.length > 0, 'random case did not record a change')
+      distinct.add(Buffer.from(source).toString('base64'))
+      for (const k of ['inserts', 'updates', 'deletes', 'indirect']) stats[k] += plan[k]
+      stats.composite += Number(plan.composite)
+      stats.multiTable += Number(plan.tables > 1)
+      stats.width128 += Number(plan.width === 128)
+      stats.width256 += Number(plan.width >= 256)
+    })
+  }
+  stats.distinctChangesets = distinct.size
+  assert.equal(stats.distinctChangesets, cases, 'generated duplicate changeset')
+  stats.boundaries = boundaries(api, checkPair, (label, run) =>
+    scenario('diff', seed, cases, 'boundary/' + label, run))
+  return stats
+}
+
+// Every chain starts with all five legal ordered pairs. Later transactions
+// can revisit any subset of the rows. Data values and masks are independently
+// randomized. The expected state always comes from running the SQL.
+const chainDDL = `
+  CREATE TABLE q(k, a, tenant, b, shard, c, PRIMARY KEY(shard,k,tenant)) WITHOUT ROWID;
+  CREATE TABLE n(k PRIMARY KEY, a, b, c);`
+
+function chain(index, rng) {
+  const steps = 2 + index % 5
+  const sql = Array(steps).fill('')
+  let setup = chainDDL
+  const start = ['IU', 'ID', 'UU', 'UD', 'DI', 'DI', 'UU', 'IU']
+  const keys = [
+    "x'61'", "x'61'", "'a'", "'a'",
+    '9007199254740992.0', '9007199254740993', '9223372036854775807', '-0.25'
+  ]
+  for (let i = 0; i < start.length; i++) {
+    const table = i < 4 ? 'q' : 'n'
+    const k = keys[i]
+    const shard = i % 2 ? '1.25' : '-9223372036854775808'
+    const tenant = "'zone'"
+    const where = 'k=' + k + (table === 'q' ? ` AND shard=${shard} AND tenant=${tenant}` : '')
+    const add = ([a, b, c]) => insert(table, table === 'q' ? [k, a, tenant, b, shard, c] : [k, a, b, c])
+    const fresh = () => list(3, () => value(rng))
+    const initial = fresh()
+    let row = start[i][0] === 'I' ? null : initial.slice()
+    if (row) setup += add(row)
+    for (let step = 0; step < steps; step++) {
+      if (step > 1 && i > 0 && rng(3) === 0) continue
+      const op = start[i][step] ?? (!row ? 'I' : rng(3) === 0 ? 'D' : 'U')
+      if (op === 'I') {
+        row = i === 4 && step === 1 ? initial.slice() : fresh()
+        sql[step] += add(row)
+      } else if (op === 'D') {
+        sql[step] += remove(table, where)
+        row = null
+      } else {
+        const restore = i === 6 && step === 1
+        const mask = step < 2 && i === 2 ? 1 << step : step < 2 && i === 6 ? 1 : 1 + rng(7)
+        const values = []
+        for (const [column, name] of ['a', 'b', 'c'].entries()) {
+          if (mask & (1 << column)) {
+            row[column] = restore ? initial[column] : changed(rng, row[column])
+            values.push(name + '=' + row[column])
+          }
+        }
+        sql[step] += update(table, where, values)
+      }
+    }
+  }
+  return database(setup, db => {
+    const before = snapshot(db)
+    const pairs = sql.map(statement => transaction(db, statement))
+    return { setup, before, pairs, after: snapshot(db) }
+  })
+}
+
+function rejectSequences(api) {
+  const schema = 'CREATE TABLE t(k PRIMARY KEY, a, b);'
+  const add = 'INSERT INTO t VALUES(1,2,3);'
+  const setup = schema + add
+  const ops = {
+    I: capture(schema, add),
+    U: capture(setup, 'UPDATE t SET a=4'),
+    D: capture(setup, 'DELETE FROM t')
+  }
+  const invalid = ['II', 'UI', 'DU', 'DD']
+  for (const fmt of ['t', 'p']) {
+    const group = sequence => api.group([...sequence].map(op => ops[op][fmt]), fmt === 'p')
+    for (const sequence of invalid) assert.throws(() => group(sequence), /SequenceConflict/)
+    assert.equal(group('ID').length, 0)
+    const same = group('DI')
+    if (fmt === 't') assert.equal(same.length, 0)
+    replay(setup, same, state(setup))
+  }
+  const changed = setup + 'UPDATE t SET a=4;'
+  const restore = capture(changed, 'UPDATE t SET a=2')
+  const partial = capture(changed, 'UPDATE t SET a=2,b=5')
+  assert.equal(api.group([ops.U.t, restore.t], false).length, 0)
+  sameBytes(api.group([ops.U.t, partial.t], false), capture(setup, 'UPDATE t SET b=5').t,
+    'reverted column disappears from the T mask')
+  return invalid
+}
+
+export function changegroup(api, cases = 2000, seed = 39) {
+  const stats = { cases, seed, transactions: 0, byLength: {}, legal: ['IU', 'ID', 'UU', 'UD', 'DI'] }
+  for (let i = 0; i < cases; i++) {
+    scenario('changegroup', seed, cases, i + 1, () => {
+      const { setup, before, after, pairs } = chain(i, random(seed, i))
+      // Replaying each transaction is a separate oracle from the SQL source.
+      // Compare both with the single merged packet on independent databases.
+      for (const f of ['t', 'p']) {
+        database(setup, db => {
+          for (const pair of pairs) apply(db, pair[f])
+          assert.deepEqual(snapshot(db), after, f + ' sequential apply vs SQL')
+        })
+      }
+      const t = api.group(pairs.map(pair => pair.t), false)
+      const p = api.group(pairs.map(pair => pair.p), true)
+      const { inverse } = api.codec(t, false)
+      replay(setup, t, after, { before, inverse })
+      replay(setup, p, after)
+      stats.transactions += pairs.length
+      stats.byLength[pairs.length] = (stats.byLength[pairs.length] ?? 0) + 1
+    })
+  }
+  stats.rejected = scenario('changegroup', seed, cases, 'matrix', () => rejectSequences(api))
+  return stats
+}
+
+const branchCases = [
+  'DisjointUpdateAutoMerged', 'UpdateUpdateColumn', 'InsertInsert', 'UpdateDelete',
+  'DeleteUpdate', 'ConvergentDelete', 'IdenticalInsert', 'ConvergentUpdateColumn',
+  'TwoConflictingColumns', 'IntegerVsReal', 'DistinctKeys'
+]
+const policies = ['AbortOnConflict', 'PreferLocal', 'PreferRemote']
+const reversed = {
+  AbortOnConflict: 'AbortOnConflict', PreferLocal: 'PreferRemote', PreferRemote: 'PreferLocal',
+  UpdateDelete: 'DeleteUpdate', DeleteUpdate: 'UpdateDelete'
+}
+
+function branches(index, rng) {
+  const label = branchCases[index % branchCases.length]
+  const schema = `
+    CREATE TABLE t(k, a, tenant, b, shard, c, d, PRIMARY KEY(shard,k,tenant)) WITHOUT ROWID;
+    CREATE TABLE side(k PRIMARY KEY, payload);`
+  const k = pick(rng, ['9007199254740993', '-9223372036854775808', '2.25', "x'6100'"])
+  const tenant = `x'${hex(rng, 4)}'`
+  const key = `k=${k} AND tenant=${tenant} AND shard=1`
+  const add = (a, b, c, d) => insert('t', [k, a, tenant, b, 1, c, d])
+  const edit = values => update('t', key, values)
+  const del = remove('t', key)
+  const x = value(rng), y = value(rng), l = value(rng), r = value(rng)
+  const other = changed(rng, x)
+  // Each device also writes an unrelated key. Dropping the losing branch
+  // wholesale would lose that row, even for a DELETE/UPDATE conflict.
+  const sideL = insert('side', [1, value(rng)])
+  const sideR = insert('side', [2, value(rng)])
+  const setup = schema + (label.endsWith('Insert') ? '' :
+    add("'base a'", "'base b'", "'base c'", "'base d'"))
+  let left, right
+  let kinds = []
+  let bothUpdates = false
+  switch (label) {
+    case 'InsertInsert':
+    case 'IdenticalInsert':
+      left = add(x, y, l, r)
+      right = add(label === 'InsertInsert' ? other : x, y, l, r)
+      if (label === 'InsertInsert') kinds = [label]
+      break
+    case 'ConvergentDelete':
+      left = right = del
+      break
+    case 'UpdateDelete':
+    case 'DeleteUpdate':
+      left = label === 'UpdateDelete' ? edit('a=' + x) : del
+      right = label === 'DeleteUpdate' ? edit('b=' + y) : del
+      kinds = [label]
+      break
+    case 'DistinctKeys':
+      left = right = ''
+      break
+    default: {
+      bothUpdates = true
+      // Overlapping edits also change c and d independently. For these
+      // UPDATEs SQL can express the policy by running the winner last.
+      const lc = 'c=' + l, rd = 'd=' + r
+      left = edit(`a=${x},${lc}`)
+      right = edit(`a=${other},${rd}`)
+      if (label === 'DisjointUpdateAutoMerged') right = edit(`b=${y},${rd}`)
+      if (label === 'ConvergentUpdateColumn') right = edit(`a=${x},${rd}`)
+      if (label === 'UpdateUpdateColumn') kinds = [label]
+      if (label === 'TwoConflictingColumns') {
+        left = edit(`a=${x},b=${y},${lc}`)
+        right = edit(`a=${other},b=${changed(rng, y)},${rd}`)
+        kinds = ['UpdateUpdateColumn', 'UpdateUpdateColumn']
+      }
+      if (label === 'IntegerVsReal') {
+        left = edit('a=1,' + lc)
+        right = edit('a=1.0,' + rd)
+        kinds = ['UpdateUpdateColumn']
+      }
+    }
+  }
+  const expected = policy => {
+    const [win, lose] = policy === 'PreferRemote' ? [right, left] : [left, right]
+    return state(setup + sideL + sideR + (bothUpdates ? lose : '') + win)
+  }
+  return {
+    label, setup, expected, kinds,
+    local: capture(setup, left + sideL),
+    remote: capture(setup, right + sideR)
+  }
+}
+
+function verifyBranches(api, sample) {
+  const { label, kinds, setup, local, remote, expected } = sample
+  const before = state(setup)
+  if (label === 'DisjointUpdateAutoMerged' || label === 'DistinctKeys') {
+    // The two live replicas can exchange independent edits directly.
+    const converged = expected('AbortOnConflict')
+    for (const order of [[local, remote], [remote, local]]) {
+      for (const fmt of ['t', 'p']) {
+        database(setup, db => {
+          for (const pair of order) apply(db, pair[fmt])
+          assert.deepEqual(snapshot(db), converged)
+        })
+      }
+    }
+  }
+  for (const policy of policies) {
+    const abort = policy === 'AbortOnConflict' && kinds.length > 0
+    const after = abort ? undefined : expected(policy)
+    for (const fmt of ['t', 'p']) {
+      for (const swap of [false, true]) {
+        const merge = () => swap
+          ? api.merge(remote[fmt], local[fmt], reversed[policy], fmt === 'p')
+          : api.merge(local[fmt], remote[fmt], policy, fmt === 'p')
+        if (abort) {
+          assert.throws(merge, /MergeConflict/)
+          continue
+        }
+        const result = merge()
+        assert.deepEqual(result.kinds, kinds.map(k => swap ? reversed[k] ?? k : k))
+        assert.equal(result.disjoint, Number(label === 'DisjointUpdateAutoMerged'))
+        assert.equal(result.identical, Number(label === 'IdenticalInsert'))
+        assert.equal(result.deletes, Number(label === 'ConvergentDelete'))
+        const rollback = fmt === 't' ? { before, inverse: api.codec(result.bytes, false).inverse } : null
+        replay(setup, result.bytes, after, rollback)
+      }
+    }
+  }
+}
+
+export function conflict(api, cases = 330, seed = 39) {
+  const stats = { cases, seed, byKind: {}, policies }
+  for (let i = 0; i < cases; i++) {
+    scenario('conflict', seed, cases, i + 1, () => {
+      const pair = branches(i, random(seed, i))
+      verifyBranches(api, pair)
+      stats.byKind[pair.label] = (stats.byKind[pair.label] ?? 0) + 1
+    })
+  }
+  scenario('conflict', seed, cases, 'schema', () => {
+    const local = capture('CREATE TABLE t(k PRIMARY KEY,v)', 'INSERT INTO t VALUES(1,2)')
+    const remote = capture('CREATE TABLE T(k,v PRIMARY KEY)', 'INSERT INTO T VALUES(1,2)')
+    for (const fmt of ['t', 'p']) {
+      for (const policy of policies) {
+        assert.throws(() => api.merge(local[fmt], remote[fmt], policy, fmt === 'p'), /SchemaMismatch/)
+      }
+    }
+  })
+  return stats
+}

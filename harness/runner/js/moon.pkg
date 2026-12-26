@@ -1,0 +1,8 @@
+import {
+  "newtype-star/session_oracle" @runner,
+}
+
+options(
+  pkgtype: { "kind": "foreign_library" },
+  link: { "js": { "format": "esm" } },
+)

@@ -1,0 +1,19 @@
+// Generated file, DON'T EDIT IT
+package "newtype-star/session_oracle"
+
+// Values
+pub fn codec(BytesView, Bool) -> Bytes
+
+pub fn group(BytesView, Bool) -> Bytes
+
+pub fn length_at(BytesView, Int32) -> Int32
+
+pub fn merge(BytesView, BytesView, String, Bool) -> Bytes
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

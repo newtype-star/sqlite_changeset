@@ -1,0 +1,17 @@
+// Generated file, DON'T EDIT IT
+package "newtype-star/session_oracle/js"
+
+// Values
+pub fn codec(Bytes, Bool) -> Bytes
+
+pub fn group(Bytes, Bool) -> Bytes
+
+pub fn merge(Bytes, Bytes, String, Bool) -> Bytes
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits
