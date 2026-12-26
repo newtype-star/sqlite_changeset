@@ -98,6 +98,42 @@ fn append_key_cell(out : @buffer.Buffer, cell : Cell) -> Unit {
 }
 
 ///|
+/// Ordinals are part of the schema. A missing suffix starts at the
+/// first column past the shorter header.
+fn first_pk_mismatch(a : Bytes, b : Bytes) -> Int32? {
+  let n = a.length().min(b.length())
+  for i in 0..<n {
+    if a[i] != b[i] {
+      return Some(i)
+    }
+  }
+  if a.length() == b.length() {
+    None
+  } else {
+    Some(n)
+  }
+}
+
+///|
+/// An UPDATE may repeat an unchanged key or change only its storage.
+/// Prefer the first component that actually moves the logical identity.
+fn key_change_column(op : Op, columns : Array[Int32]) -> Int32? {
+  guard op is Update(old~, new~) else { return None }
+  let mut first = None
+  for col in columns {
+    if new[col] != Undefined {
+      if old[col].compare_storage(new[col]) != 0 {
+        return Some(col)
+      }
+      if first is None {
+        first = Some(col)
+      }
+    }
+  }
+  first
+}
+
+///|
 /// Original identity of a validated row. Patch deletes already carry the
 /// compact key in column order, so this path never scans the table width.
 fn row_key(table : Table, change : Change, columns? : Array[Int32]) -> Bytes {

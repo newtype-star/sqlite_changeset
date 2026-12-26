@@ -481,17 +481,19 @@ test "joint input budget is charged before cancellation, even for identical logs
   let both = Limits::new(max_bytes=40, max_cells=6, max_tables=2, max_columns=3)
   assert_eq(merge_three_way(a, a, policy=AbortOnConflict, limits=both).batch, a)
   for
-    (limits, budget) in [
-      (Limits::new(max_bytes=39), @sqlite_changeset.Budget::TotalBytes),
-      (Limits::new(max_cells=5), Cells),
-      (Limits::new(max_tables=1), Tables),
-      (Limits::new(max_columns=2), Columns),
+    (limits, expected) in [
+      (
+        Limits::new(max_bytes=39),
+        @sqlite_changeset.LimitExceeded(TotalBytes, 39, 40),
+      ),
+      (Limits::new(max_cells=5), LimitExceeded(Cells, 5, 6)),
+      (Limits::new(max_tables=1), LimitExceeded(Tables, 1, 2)),
+      (Limits::new(max_columns=2), LimitExceeded(Columns, 2, 3)),
     ] {
     let result = Ok(analyze_conflicts(a, a, limits~)) catch { e => Err(e) }
-    guard result is Err(e) && e.code() is LimitExceeded(resource, _, _) else {
-      fail("budget not enforced")
-    }
-    assert_eq(resource, budget)
+    guard result is Err(e) else { fail("budget not enforced") }
+    assert_eq(e.code(), expected)
+    assert_eq(e.table_index(), Some(0))
   }
   let cancelled = a.detach()
   cancelled.tables[0].changes.push({

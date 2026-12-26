@@ -151,8 +151,8 @@ pub fn Batch::concat(self : Batch, other : Batch) -> Batch raise SessionError {
   if self.format != other.format {
     raise session_error(FormatMismatch)
   }
-  let first = validate_batch(self, Limits::unlimited())
-  let last = validate_batch(other, Limits::unlimited())
+  let (first, _) = validate_batch(self, Limits::unlimited())
+  let (last, _) = validate_batch(other, Limits::unlimited())
   if last > 0x7fffffff - first {
     raise session_error(LimitExceeded(TotalBytes, 0x7fffffff, 0x7fffffff))
   }

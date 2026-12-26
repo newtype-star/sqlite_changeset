@@ -337,13 +337,7 @@ fn ConflictReport::merge_table(
   rhs : GroupTable,
   policy~ : ConflictPolicy,
 ) -> Table {
-  if lhs.pk != rhs.pk {
-    let mut col = 0
-    while col < lhs.pk.length() &&
-          col < rhs.pk.length() &&
-          lhs.pk[col] == rhs.pk[col] {
-      col += 1
-    }
+  if first_pk_mismatch(lhs.pk, rhs.pk) is Some(col) {
     self.note(SchemaMismatch, tables, column=col)
     return lhs.materialize(copy_rows=false)
   }
@@ -408,7 +402,9 @@ fn compare_branches(
   let left_group = Changegroup::new(limits~)
   left_group.add_batch(lhs)
   let right_group = Changegroup::new(limits=left_group.remaining())
-  right_group.add_batch(rhs)
+  right_group.add_batch(rhs) catch {
+    e => raise left_group.cumulative(e)
+  }
   let left = left_group.live_tables()
   let right = right_group.live_tables()
   let report : ConflictReport = { conflicts: [], resolved: [], }

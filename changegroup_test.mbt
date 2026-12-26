@@ -430,21 +430,29 @@ test "cumulative budgets count inputs even when all rows cancel" {
   assert_eq(exact.stats().input_cells, 6)
   assert_eq(exact.stats().output_tables, 0)
   assert_eq(exact.encode(), b"")
-  assert_eq(cg_reject(exact, a).code(), LimitExceeded(Tables, 0, 1))
+  assert_eq(cg_reject(exact, a).code(), LimitExceeded(Tables, 2, 3))
   for
-    (limit, expected) in [
-      (Limits::new(max_bytes=total - 1), @sqlite_changeset.TotalBytes),
-      (Limits::new(max_cells=5), @sqlite_changeset.Cells),
-      (Limits::new(max_tables=1), @sqlite_changeset.Tables),
+    (limit, expected, at) in [
+      (
+        Limits::new(max_bytes=total - 1),
+        @sqlite_changeset.LimitExceeded(TotalBytes, total - 1, total),
+        b.encode().length() - 1,
+      ),
+      (Limits::new(max_cells=5), LimitExceeded(Cells, 5, 6), 7),
+      (Limits::new(max_tables=1), LimitExceeded(Tables, 1, 2), 0),
     ] {
     let group = @sqlite_changeset.Changegroup::new(limits=limit)
     group.add_batch(a)
-    let e = cg_reject(group, b)
-    guard e.code() is LimitExceeded(budget, _, _) else {
-      fail("missing budget error")
-    }
-    assert_eq(budget, expected)
-    assert_eq(e.table_index(), Some(0))
+    let before = group.stats()
+    let model = cg_reject(group, b)
+    assert_eq(model.code(), expected)
+    assert_eq(model.table_index(), Some(0))
+    let wire = Ok(group.add_bytes(b.encode())) catch { e => Err(e) }
+    guard wire is Err(e) else { fail("accepted an over-budget packet") }
+    assert_eq(e.code(), expected)
+    assert_eq(e.offset(), Some(at))
+    assert_eq(group.stats(), before)
+    assert_eq(group.output(), a)
   }
   let narrow = @sqlite_changeset.Changegroup::new(
     limits=Limits::new(max_columns=2),
@@ -512,9 +520,12 @@ test "wire input uses actual byte length and forwards strictness and format" {
   assert_eq(group.stats().input_bytes, overlong.length())
   assert_eq(group.encode(), canonical)
   let no_budget = Ok(group.add_bytes(canonical)) catch { e => Err(e) }
-  guard no_budget is Err(err) && err.code() is LimitExceeded(TotalBytes, 0, _) else {
-    fail("wire bytes not charged")
-  }
+  guard no_budget is Err(err) else { fail("wire bytes not charged") }
+  assert_eq(
+    err.code(),
+    LimitExceeded(TotalBytes, overlong.length(), overlong.length() + 1),
+  )
+  assert_eq(err.offset(), Some(0))
   assert_eq(group.stats().input_changes, 1)
   let patch = @sqlite_changeset.Changegroup::new()
   patch.add_bytes(b"", format=Patchset)
@@ -523,7 +534,51 @@ test "wire input uses actual byte length and forwards strictness and format" {
   guard mismatch is Err(problem) else { fail("mixed formats accepted") }
   assert_eq(problem.code(), FormatMismatch)
   assert_eq(problem.table_index(), Some(0))
+  assert_eq(problem.offset(), Some(0))
   assert_eq(patch.stats().input_bytes, 0)
+}
+
+///|
+test "locked patchsets accept empty transactions and reject the first mismatched byte" {
+  let packet = b"P\x02\x01\x00t\x00\x12\x00\x03\x01a\x05"
+  let group = @sqlite_changeset.Changegroup::new()
+  group.add_bytes(packet)
+  let counts = group.stats()
+  group.add_bytes(b"")
+  group.add_bytes(b"", format=Patchset, mode=Strict)
+  let explicit = Ok(group.add_bytes(b"?", format=Changeset)) catch {
+    e => Err(e)
+  }
+  guard explicit is Err(e) else {
+    fail("ignored a conflicting format assertion")
+  }
+  assert_eq((e.code(), e.offset()), (FormatMismatch, None))
+  let implicit = Ok(group.add_bytes(Bytes::make(65536, 0x54))) catch {
+    e => Err(e)
+  }
+  guard implicit is Err(bad) else { fail("accepted a changeset marker") }
+  assert_eq((bad.code(), bad.offset()), (FormatMismatch, Some(0)))
+  assert_eq(group.stats(), counts)
+  assert_eq(group.encode(), packet)
+}
+
+///|
+test "a moved composite key points to the first logically changed component" {
+  let pk = b"\x02\x00\x01"
+  let rename = cg_row(
+    Update(old=[Integer(1), Undefined, Integer(2)], new=[
+      Cell::real(1.0),
+      Undefined,
+      Integer(3),
+    ]),
+  )
+  let taken = cg_row(Insert([Integer(1), Null, Integer(3)]))
+  let group = @sqlite_changeset.Changegroup::new()
+  let error = cg_reject(
+    group,
+    Batch::new(Changeset, [cg_table([taken, rename], pk~)]),
+  )
+  assert_eq((error.code(), error.column_index()), (SequenceConflict, Some(2)))
 }
 
 ///|

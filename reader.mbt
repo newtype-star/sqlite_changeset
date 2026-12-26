@@ -108,6 +108,15 @@ fn Reader::new(
 }
 
 ///|
+fn Reader::clear_buffers(self : Reader) -> Unit {
+  self.scratch.buf = @buffer.Buffer()
+  self.first = []
+  self.second = []
+  self.pk = b""
+  self.keys = []
+}
+
+///|
 fn Reader::problem(
   self : Reader,
   code : ErrorCode,

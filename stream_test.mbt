@@ -33,6 +33,23 @@ fn chunk_events(
 }
 
 ///|
+fn check_closed(d : StreamDecoder, pos : Int32) -> Unit raise {
+  assert_eq(Show::to_string(d), "StreamDecoder(bytes=\{pos}, closed=true)")
+  let closed : SessionError = SessionError(
+    code=StreamClosed,
+    offset=Some(pos),
+    stream_offset=Some(pos.to_int64()),
+    table_index=None,
+    change_index=None,
+    column_index=None,
+  )
+  let pushed = Ok(d.push(b"\x00")) catch { e => Err(e) }
+  let finished = Ok(d.finish()) catch { e => Err(e) }
+  assert_eq(pushed, Err(closed))
+  assert_eq(finished, Err(closed))
+}
+
+///|
 test "every split, including in names, numbers, sizes and text" {
   let big = Table::new("记录", column_count=128, pk_columns=[3, 0], changes=[
     {
@@ -74,6 +91,7 @@ test "every split, including in names, numbers, sizes and text" {
     for item in s.finish() {
       items.push(item)
     }
+    check_closed(s, wire.length())
     assert_eq(items, expected)
     let tables : Array[Table] = []
     for event in items {
@@ -116,15 +134,40 @@ test "consumer termination and stream lifecycle" {
   assert_eq(err.code(), UnexpectedEof)
   assert_eq(err.stream_offset(), Some(5L))
   assert_true(Show::to_string(err).contains("at byte 5"))
-  let closed = Ok(d.push(b"\x00")) catch { e => Err(e) }
-  guard closed is Err(closed) else { fail("continued after finish") }
-  assert_eq(closed.code(), StreamClosed)
-  let failed = StreamDecoder::new()
-  let invalid = Ok(failed.push(b"?")) catch { e => Err(e) }
-  assert_true(invalid is Err(_))
-  let again = Ok(failed.finish()) catch { e => Err(e) }
-  guard again is Err(err2) else { fail("continued after failure") }
-  assert_eq(err2.code(), StreamClosed)
+  check_closed(d, 5)
+}
+
+///|
+test "failed streams count up to the decisive byte for every split" {
+  let cases : Array[(Bytes, ErrorCode, Int32, Int32)] = [
+    (b"?", InvalidHeader, 0, 0),
+    (b"T\x01\x01t\x00\x12\x02!", InvalidIndirect, 6, 6),
+    (b"T\x01\x01t\x00\x12\x00\x03\x01A\x12\x02", InvalidIndirect, 11, 11),
+    (b"T\x88\x80\x80\x80", VarintOverflow, 1, 4),
+    (b"T\x03\x00\x00\x00!", InvalidPrimaryKey, 2, 4),
+    (b"T\x01\x01\xed\xa0\x80\x00!", InvalidName, 3, 6),
+    (b"T\x01\x01t\x00\x17\x00\x03\x00\x00", InvalidUpdate, 5, 9),
+    (b"T\x01\x01t\x00\x12\x00\x03\x81\x00x", UnexpectedEof, 11, 11),
+  ]
+  for (wire, code, offset, consumed) in cases {
+    for split in 0..<=wire.length() {
+      let d = StreamDecoder::new(mode=Strict)
+      let result = try {
+        for i in 0..<split {
+          ignore(d.push(wire[i:i + 1]))
+        }
+        ignore(d.push(wire[split:]))
+        ignore(d.finish())
+        None
+      } catch {
+        e => Some(e)
+      }
+      guard result is Some(e) else { fail("accepted malformed stream") }
+      assert_eq(e.code(), code)
+      assert_eq(e.stream_offset(), Some(offset.to_int64()))
+      check_closed(d, consumed)
+    }
+  }
 }
 
 ///|

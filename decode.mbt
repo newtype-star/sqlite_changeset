@@ -26,16 +26,17 @@ fn Reader::feed(
   let base = self.consumed.to_int()
   let end = input.length().min(self.limits.max_bytes - base)
   let mut pos = 0
+  // On failure pos points to the byte that triggered the error, even
+  // when its diagnostic refers back to the start of a field or row.
+  defer {
+    self.consumed += pos.to_int64()
+  }
   while pos < end {
     let at = base + pos
     let b = input[pos]
     match self.phase {
-      Boundary => {
-        self.boundary(b, at)
-        pos += 1
-      }
-      Width | Length => {
-        pos += 1
+      Boundary => self.boundary(b, at)
+      Width | Length =>
         if self.length_byte(b, notes) is Some(n) {
           if self.phase == Width {
             self.read_width(n)
@@ -48,18 +49,17 @@ fn Reader::feed(
             self.phase = Payload
           }
         }
-      }
       Primary | Payload => {
         let count = self.need.min(end - pos)
         let piece = input[pos:pos + count]
-        pos += count
+        pos += count - 1
         self.need -= count
         if self.need != 0 {
           self.scratch.buf.write_bytesview(piece)
         } else {
           let all = self.scratch.complete(piece)
           if self.phase == Primary {
-            self.read_pk(all, base + pos)
+            self.read_pk(all, at + count)
           } else if !self.accept(self.value(all), emit) {
             return false
           }
@@ -72,27 +72,26 @@ fn Reader::feed(
         }
         if pos == end {
           self.scratch.buf.write_bytesview(input[start:pos])
-        } else {
-          let name = self.scratch.complete(input[start:pos])
-          if self.strict && (name.is_empty() || !valid_utf8(name)) {
-            raise self.problem(InvalidName, self.name_start)
-          }
-          let table : Table = {
-            raw_name: name.to_owned(),
-            pk: self.pk,
-            changes: [],
-          }
-          pos += 1
-          self.phase = Boundary
-          if !emit(
-              TableHeader(
-                format=self.format.unwrap_or(Changeset),
-                table~,
-                offset=self.header_start.to_int64(),
-              ),
-            ) {
-            return false
-          }
+          break
+        }
+        let name = self.scratch.complete(input[start:pos])
+        if self.strict && (name.is_empty() || !valid_utf8(name)) {
+          raise self.problem(InvalidName, self.name_start)
+        }
+        let table : Table = {
+          raw_name: name.to_owned(),
+          pk: self.pk,
+          changes: [],
+        }
+        self.phase = Boundary
+        if !emit(
+            TableHeader(
+              format=self.format.unwrap_or(Changeset),
+              table~,
+              offset=self.header_start.to_int64(),
+            ),
+          ) {
+          return false
         }
       }
       Indirect => {
@@ -101,11 +100,9 @@ fn Reader::feed(
         }
         self.indirect = b == 1
         self.phase = Tag
-        pos += 1
       }
       Tag => {
         self.start_cell(b, at)
-        pos += 1
         match b {
           0 | 5 =>
             if !self.accept(if b == 0 { Undefined } else { Null }, emit) {
@@ -119,12 +116,12 @@ fn Reader::feed(
         }
       }
     }
+    pos += 1
   }
-  self.consumed += pos.to_int64()
   if pos < input.length() {
     let limit = self.limits.max_bytes
     raise self.problem(
-      LimitExceeded(TotalBytes, limit, observed(self.consumed + 1L)),
+      LimitExceeded(TotalBytes, limit, observed(limit.to_int64() + 1L)),
       limit,
     )
   }
@@ -156,6 +153,16 @@ pub fn decode(
   mode~ : DecodeMode = Compatible,
   limits~ : Limits = Limits::default(),
 ) -> Batch raise SessionError {
+  decode_counted(input, format?, mode~, limits~).0
+}
+
+///|
+fn decode_counted(
+  input : BytesView,
+  format? : Format,
+  mode~ : DecodeMode,
+  limits~ : Limits,
+) -> (Batch, Int32) raise SessionError {
   let reader = Reader::new(format, mode, limits)
   let tables : Array[Table] = []
   let notes = []
@@ -170,7 +177,10 @@ pub fn decode(
     }),
   )
   reader.end_input()
-  { format: reader.format.unwrap_or(Changeset), tables, length_notes: notes, }
+  (
+    { format: reader.format.unwrap_or(Changeset), tables, length_notes: notes, },
+    reader.cells,
+  )
 }
 
 ///|

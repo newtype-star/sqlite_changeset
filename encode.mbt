@@ -37,7 +37,7 @@ fn write_record(buf : @buffer.Buffer, row : Array[Cell]) -> Unit {
 /// Raw primary-key ordinals, names, value bytes and floating bits are preserved.
 #as_free_fn
 pub fn Batch::encode(self : Batch) -> Bytes raise SessionError {
-  let size = validate_batch(self, Limits::unlimited())
+  let (size, _) = validate_batch(self, Limits::unlimited())
   let buf = @buffer.Buffer(capacity=size)
   for table in self.tables {
     buf.write_byte(if self.format == Changeset { 0x54 } else { 0x50 })

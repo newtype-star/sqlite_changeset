@@ -66,7 +66,10 @@ fn observed(n : Int64) -> Int32 {
 ///|
 /// All input models, including caller-created mutable arrays, take this
 /// path before encoding, transforming or entering a changegroup.
-fn validate_batch(batch : Batch, limits : Limits) -> Int32 raise SessionError {
+fn validate_batch(
+  batch : Batch,
+  limits : Limits,
+) -> (Int32, Int32) raise SessionError {
   limits.validate()
   let mut total = 0L
   let mut cells = 0
@@ -175,5 +178,5 @@ fn validate_batch(batch : Batch, limits : Limits) -> Int32 raise SessionError {
       }
     }
   }
-  total.to_int()
+  (total.to_int(), cells)
 }

@@ -42,6 +42,43 @@ test "typed key replacement stays atomic across later edits, failed adds and del
 }
 
 ///|
+test "a replacement followed by a logical move normalizes to one stable update" {
+  let before = cg_row(Delete([Integer(1), Text(b"A"), Null]))
+  let fresh = cg_row(Insert([Cell::real(1.0), Text(b"A"), Null]))
+  let rename = cg_row(
+    Update(old=[Cell::real(1.0), Text(b"A"), Undefined], new=[
+      Text(b"X"),
+      Text(b"B"),
+      Undefined,
+    ]),
+  )
+  let expected = cg_batch([
+    cg_row(
+      Update(old=[Integer(1), Text(b"A"), Undefined], new=[
+        Text(b"X"),
+        Text(b"B"),
+        Undefined,
+      ]),
+    ),
+  ])
+  let original = @sqlite_changeset.Changegroup::new()
+  original.add_batch(cg_batch([before, fresh]))
+  original.add_batch(cg_batch([rename]))
+  assert_eq(original.output(), expected)
+  assert_eq(original.stats().output_changes, 1)
+  let replay = @sqlite_changeset.Changegroup::new()
+  replay.add_bytes(original.encode())
+  assert_eq(replay.output(), expected)
+  for group in [original, replay] {
+    let stale = cg_batch([cg_row(Insert([Integer(1), Text(b"C"), Null]))])
+    assert_eq(cg_reject(group, stale).code(), SequenceConflict)
+    group.add_batch(cg_batch([cg_row(Delete([Text(b"X"), Text(b"B"), Null]))]))
+    assert_eq(group.output(), cg_batch([before]))
+    assert_eq(group.stats().output_changes, 1)
+  }
+}
+
+///|
 test "a numerically equal patch locator never overwrites an inserted key" {
   let initial = cg_row(Insert([Integer(1), Null, Integer(3)]))
   let edit = cg_row(PatchUpdate([Cell::real(1.0), Text(b"A"), Undefined]))

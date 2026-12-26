@@ -98,6 +98,31 @@ fn Changegroup::remaining(self : Changegroup) -> Limits {
 }
 
 ///|
+/// Validation uses the remaining allowance. Report the original ceiling
+/// and cumulative observation while preserving the failing input's location.
+fn Changegroup::cumulative(
+  self : Changegroup,
+  e : SessionError,
+) -> SessionError {
+  guard e.code() is LimitExceeded(budget, _, seen) else { return e }
+  let (limit, prior) = match budget {
+    TotalBytes => (self.limits.max_bytes, self.counts.input_bytes)
+    Tables => (self.limits.max_tables, self.counts.input_tables)
+    Cells => (self.limits.max_cells, self.counts.input_cells)
+    Columns => return e
+  }
+  let total = observed(prior.to_int64() + seen.to_int64())
+  SessionError(
+    code=LimitExceeded(budget, limit, total),
+    offset=e.offset(),
+    table_index=e.table_index(),
+    change_index=e.change_index(),
+    column_index=e.column_index(),
+    stream_offset=e.stream_offset(),
+  )
+}
+
+///|
 /// Validate against the remaining limits and add atomically. Charges the
 /// canonical encoding length. Failed adds leave the group unchanged.
 /// A moved key can be updated or deleted by its new value. Both ends of
@@ -108,22 +133,36 @@ pub fn Changegroup::add_batch(
   self : Changegroup,
   batch : Batch,
 ) -> Unit raise SessionError {
-  let size = validate_batch(batch, self.remaining())
-  self.accumulate(batch, size)
+  let (size, cells) = validate_batch(batch, self.remaining()) catch {
+    e => raise self.cumulative(e)
+  }
+  self.accumulate(batch, size, cells)
 }
 
 ///|
 /// Decode against the remaining limits and add atomically. Charges actual
 /// wire length, including any extra bytes in compatible varints.
-/// Pass format=Patchset for a zero-byte patchset.
+/// Pass format=Patchset for a zero-byte first patchset. Later empty
+/// transactions inherit the format locked by the first successful add.
 pub fn Changegroup::add_bytes(
   self : Changegroup,
   data : BytesView,
   format? : Format,
   mode~ : DecodeMode = Compatible,
 ) -> Unit raise SessionError {
-  let batch = decode(data, format?, mode~, limits=self.remaining())
-  self.accumulate(batch, data.length())
+  if format is Some(f) && self.format is Some(locked) && f != locked {
+    raise session_error(FormatMismatch)
+  }
+  let expected = if format is None { self.format } else { format }
+  let (batch, cells) = decode_counted(
+    data,
+    format?=expected,
+    mode~,
+    limits=self.remaining(),
+  ) catch {
+    e => raise self.cumulative(e)
+  }
+  self.accumulate(batch, data.length(), cells)
 }
 
 ///|
@@ -199,24 +238,6 @@ fn append_change(
     }
     _ => changes.push(if copy_rows { change.copy() } else { change })
   }
-}
-
-///|
-/// For validated batches only. Validation has already bounded the sum.
-fn count_cells(batch : Batch) -> Int32 {
-  let mut total = 0
-  for table in batch.tables {
-    for change in table.changes {
-      total += match change.op {
-        Update(old~, new~) => old.length() + new.length()
-        Insert(cells)
-        | Delete(cells)
-        | PatchUpdate(cells)
-        | PatchDelete(cells) => cells.length()
-      }
-    }
-  }
-  total
 }
 
 ///|
@@ -310,6 +331,7 @@ fn Changegroup::accumulate(
   self : Changegroup,
   batch : Batch,
   size : Int32,
+  cells : Int32,
 ) -> Unit raise SessionError {
   if self.format is Some(fmt) && fmt != batch.format {
     if !batch.tables.is_empty() {
@@ -326,13 +348,7 @@ fn Changegroup::accumulate(
     let edit = edits.get_or_init(name, () => {
       GroupEdit::new(self.tables.get(name), input)
     })
-    if input.pk != edit.table.pk {
-      let mut col = 0
-      while col < input.pk.length() &&
-            col < edit.table.pk.length() &&
-            input.pk[col] == edit.table.pk[col] {
-        col += 1
-      }
+    if first_pk_mismatch(input.pk, edit.table.pk) is Some(col) {
       raise session_error(SchemaMismatch, table_index~, column_index=col)
     }
     for change_index, row in input.changes {
@@ -364,7 +380,7 @@ fn Changegroup::accumulate(
   self.counts = {
     input_bytes: before.input_bytes + size,
     input_tables: before.input_tables + batch.tables.length(),
-    input_cells: before.input_cells + count_cells(batch),
+    input_cells: before.input_cells + cells,
     input_changes: ordinal,
     output_tables,
     output_changes,
@@ -390,16 +406,6 @@ fn GroupEdit::add(
     None => (ordinal, None)
   }
   let mut destination = key
-  let mut key_column = columns[0]
-  if incoming.op is Update(new~, ..) {
-    for i in columns {
-      if new[i] != Undefined {
-        key_column = i
-        destination = next_key(table, incoming, columns~)
-        break
-      }
-    }
-  }
   fn conflict(column : Int32) -> SessionError {
     session_error(
       SequenceConflict,
@@ -408,10 +414,13 @@ fn GroupEdit::add(
       column_index=column,
     )
   }
-  if destination != key &&
-    self.index.get(destination) is Some(other) &&
-    other != id {
-    raise conflict(key_column)
+  if key_change_column(incoming.op, columns) is Some(col) {
+    destination = next_key(table, incoming, columns~)
+    if destination != key &&
+      self.index.get(destination) is Some(other) &&
+      other != id {
+      raise conflict(col)
+    }
   }
   let mut original = key
   let mut replacement : Op? = None
@@ -467,7 +476,9 @@ fn GroupEdit::add(
       }
     }
   }
-  if change.op is Update(new~, ..) && !columns.any(i => new[i] != Undefined) {
+  if replacement is Some(_) &&
+    change.op is Update(new~, ..) &&
+    (destination != original || !columns.any(i => new[i] != Undefined)) {
     replacement = None
   }
   if replacement is Some(_) {
