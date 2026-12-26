@@ -1,0 +1,15 @@
+// Generated file, DON'T EDIT IT
+package "newtype-star/inspector"
+
+// Values
+pub fn combine_sessions(Bytes, Bytes, String) -> String
+
+pub fn inspect_session(Bytes) -> String
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

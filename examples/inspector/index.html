@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+  <title>SQLite Session Inspector</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="inspector.css">
+  <script defer src="engine.js"></script>
+  <script defer src="inspector.js"></script>
+</head>
+<body>
+  <a class="skip" href="#result">Skip to results</a>
+  <header>
+    <div class="wrap line">
+      <h1>
+        <svg viewBox="0 0 32 32" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="3" y="4" width="26" height="24" rx="3"/>
+          <path d="M3 12h26M11 12v16M3 20h26"/>
+          <path d="M15 16h10M15 24h5" stroke="#70ebcb" stroke-width="3"/>
+        </svg>
+        SQLite Session Inspector
+      </h1>
+      <span class="privacy">
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <rect x="4" y="8" width="12" height="10" rx="2"/><path d="M6.5 8V6a3.5 3.5 0 0 1 7 0v2"/>
+        </svg>
+        Local only
+      </span>
+    </div>
+  </header>
+  <main class="wrap">
+    <p id="setup" role="alert">Build the offline inspector with <code>node examples/inspector/build.mjs</code> and reopen this file. JavaScript must be enabled.</p>
+    <div id="workspace" hidden>
+      <div class="toolbar line">
+        <fieldset id="operation">
+          <legend class="sr">Operation</legend>
+          <label><input type="radio" name="mode" value="inspect" checked>Inspect</label>
+          <label><input type="radio" name="mode" value="sequence">Changegroup</label>
+          <label><input type="radio" name="mode" value="merge">Three-way merge</label>
+        </fieldset>
+        <div class="picker">
+          <label for="example">Example</label>
+          <select id="example"></select>
+        </div>
+      </div>
+      <div class="layout">
+        <section class="inputs" aria-labelledby="source-heading">
+          <h2 id="source-heading">Session input</h2>
+          <p id="hint"></p>
+          <div id="sources"></div>
+          <details>
+            <summary>File formats &amp; limits</summary>
+            <p>Use raw Session bytes or a UTF-8 hex file. Spaces and line breaks are optional. Enter <code>0x</code> for an empty changeset. When combining two inputs, an empty input takes the format of the other.</p>
+            <p>Each preview accepts up to 64 KiB of binary data or 256 KiB of hex text representing up to 64 KiB. Limits apply per input to 32 groups, 64 columns, 128 changes and 2,048 cell slots.</p>
+          </details>
+        </section>
+        <section id="result" tabindex="-1" aria-labelledby="result-heading">
+          <div class="line">
+            <h2 id="result-heading">Decoded changes</h2>
+            <div id="resolution" hidden>
+              <label for="policy">Conflict policy</label>
+              <select id="policy">
+                <option value="abort">Abort on conflict</option>
+                <option value="local">Prefer local</option>
+                <option value="remote">Prefer remote</option>
+              </select>
+            </div>
+          </div>
+          <p id="status" role="status" aria-atomic="true"></p>
+          <div id="view"></div>
+        </section>
+      </div>
+      <footer class="line">
+        <span>MoonBit · newtype-star/sqlite_changeset</span>
+        <span id="version"></span>
+      </footer>
+    </div>
+  </main>
+  <template id="source">
+    <div class="slot">
+      <div class="line">
+        <label></label>
+        <div class="tools">
+          <input type="file" hidden>
+          <button class="open">Open file</button>
+          <button class="clear">Clear</button>
+        </div>
+      </div>
+      <textarea dir="ltr" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="Paste hex or drop a file here"></textarea>
+      <div class="feedback" aria-live="polite" aria-atomic="true"></div>
+    </div>
+  </template>
+</body>
+</html>
