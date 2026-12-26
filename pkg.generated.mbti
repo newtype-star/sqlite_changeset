@@ -6,7 +6,11 @@ import {
 }
 
 // Values
+pub fn decode(BytesView, format? : Format, mode? : DecodeMode, limits? : Limits) -> Batch raise SessionError
+
 pub fn detect_format(BytesView) -> Format?
+
+pub fn visit(BytesView, (StreamEvent) -> Bool, format? : Format, mode? : DecodeMode, limits? : Limits) -> Bool raise SessionError
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -22,15 +26,18 @@ pub fn SessionError::table_index(Self) -> Int32?
 pub impl Show for SessionError
 
 // Types and methods
-#derive(Eq, @debug.Debug)
+#derive(@debug.Debug)
 pub struct Batch {
   format : Format
   tables : Array[Table]
+  // private fields
 }
 pub fn Batch::detach(Self) -> Self
 #as_free_fn
 pub fn Batch::encode(Self) -> Bytes raise SessionError
+pub fn Batch::lint(Self) -> Array[LintWarning]
 pub fn Batch::new(Format, Array[Table]) -> Self
+pub impl Eq for Batch
 pub impl Show for Batch
 
 #derive(Eq, @debug.Debug)
@@ -69,6 +76,13 @@ pub(all) struct Change {
 pub fn Change::copy(Self) -> Self
 pub fn Change::detach(Self) -> Self
 pub impl Show for Change
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DecodeMode {
+  Compatible
+  Strict
+}
+pub impl Show for DecodeMode
 
 #derive(Eq, @debug.Debug)
 pub(all) enum ErrorCode {
@@ -121,6 +135,30 @@ pub impl Default for Limits
 pub impl Show for Limits
 
 #derive(Eq, @debug.Debug)
+pub(all) enum LintCode {
+  NonMinimalLength
+  EmptyTableName
+  NonUtf8Name
+  IrregularPrimaryKey
+  EmptyTableGroup
+  ExplicitNewKey
+  KeyOnlyPatchUpdate
+  DuplicateTableGroup
+  MalformedModel(ErrorCode)
+}
+pub impl Show for LintCode
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LintWarning {
+  code : LintCode
+  offset : Int32?
+  table_index : Int32
+  change_index : Int32?
+  column_index : Int32?
+}
+pub impl Show for LintWarning
+
+#derive(Eq, @debug.Debug)
 pub(all) enum Op {
   Insert(Array[Cell])
   Delete(Array[Cell])
@@ -129,6 +167,21 @@ pub(all) enum Op {
   PatchUpdate(Array[Cell])
 }
 pub impl Show for Op
+
+#derive(Eq, @debug.Debug)
+type StreamDecoder
+pub fn StreamDecoder::finish(Self) -> Array[StreamEvent] raise SessionError
+pub fn StreamDecoder::new(format? : Format, mode? : DecodeMode, limits? : Limits) -> Self
+pub fn StreamDecoder::push(Self, BytesView) -> Array[StreamEvent] raise SessionError
+pub impl Show for StreamDecoder
+
+#derive(Eq, @debug.Debug)
+pub(all) enum StreamEvent {
+  TableHeader(format~ : Format, table~ : Table, offset~ : Int64)
+  Row(change~ : Change, offset~ : Int64)
+  End(offset~ : Int64)
+}
+pub impl Show for StreamEvent
 
 #derive(Eq, @debug.Debug)
 pub(all) struct Table {

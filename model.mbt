@@ -264,10 +264,17 @@ pub fn Table::detach(self : Table) -> Table {
 
 ///|
 /// An ordered list of groups in a single format. No database is involved.
-#derive(Eq, @debug.Debug)
+#derive(@debug.Debug)
 pub struct Batch {
   format : Format
   tables : Array[Table]
+  priv length_notes : Array[LintWarning]
+}
+
+///|
+/// Source length spellings are provenance, not part of value equality.
+pub impl Eq for Batch with fn equal(a, b) {
+  a.format == b.format && a.tables == b.tables
 }
 
 ///|
@@ -277,7 +284,7 @@ pub impl Show for Batch with fn output(self, logger) {
 
 ///|
 pub fn Batch::new(format : Format, tables : Array[Table]) -> Batch {
-  { format, tables, }
+  { format, tables, length_notes: [], }
 }
 
 ///|
