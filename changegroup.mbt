@@ -1,0 +1,500 @@
+///|
+/// Counts for successful adds. A cancellation is a pair that removed a
+/// pending row. Input groups and slots are charged even if they cancel.
+#derive(Eq, @debug.Debug)
+pub struct ChangegroupStats {
+  input_bytes : Int32
+  input_tables : Int32
+  input_cells : Int32
+  input_changes : Int32
+  output_tables : Int32
+  output_changes : Int32
+  cancellations : Int32
+}
+
+///|
+pub impl Show for ChangegroupStats with fn output(self, logger) {
+  logger.write_string(@debug.to_string(self))
+}
+
+///|
+#derive(Eq, @debug.Debug)
+priv struct GroupRow {
+  original : Bytes
+  current : Bytes
+  change : Change
+  composed : Bool
+}
+
+///|
+/// Map iterates in insertion order. A stable row number preserves a row's
+/// position when an update moves its primary key.
+#derive(Eq, @debug.Debug)
+priv struct GroupTable {
+  raw_name : Bytes
+  pk : Bytes
+  columns : Array[Int32]
+  index : Map[Bytes, Int32]
+  rows : Map[Int32, GroupRow]
+}
+
+///|
+/// Accumulates consecutive transactions in one format. Table names use
+/// ASCII case folding. Text and blob keys use byte equality.
+#derive(Eq, @debug.Debug)
+struct Changegroup {
+  limits : Limits
+  tables : Map[Bytes, GroupTable]
+  mut format : Format?
+  mut counts : ChangegroupStats
+}
+
+///|
+pub impl Show for Changegroup with fn output(self, logger) {
+  logger.write_string(
+    "Changegroup(format=\{@debug.to_string(self.format)}, stats=\{self.counts})",
+  )
+}
+
+///|
+/// Bytes, cells and table groups are cumulative input limits. The column
+/// limit applies per table. Each output slot uses at most one input payload
+/// and no source slot is duplicated, even for DELETE followed by INSERT.
+/// The first successful add fixes the format, including an empty batch.
+pub fn Changegroup::new(limits~ : Limits = Limits::default()) -> Changegroup {
+  {
+    limits,
+    tables: Map([]),
+    format: None,
+    counts: {
+      input_bytes: 0,
+      input_tables: 0,
+      input_cells: 0,
+      input_changes: 0,
+      output_tables: 0,
+      output_changes: 0,
+      cancellations: 0,
+    },
+  }
+}
+
+///|
+/// Return a snapshot of the committed counters.
+pub fn Changegroup::stats(self : Changegroup) -> ChangegroupStats {
+  self.counts
+}
+
+///|
+fn Changegroup::remaining(self : Changegroup) -> Limits {
+  Limits::new(
+    max_bytes=self.limits.max_bytes - self.counts.input_bytes,
+    max_cells=self.limits.max_cells - self.counts.input_cells,
+    max_tables=self.limits.max_tables - self.counts.input_tables,
+    max_columns=self.limits.max_columns,
+  )
+}
+
+///|
+/// Validate against the remaining limits and add atomically. Charges the
+/// canonical encoding length. Failed adds leave the group unchanged.
+/// A moved key can be updated or deleted by its new value. Both ends of
+/// the move remain reserved until it is undone or folded into another op.
+/// SequenceConflict reports overlapping keys and impossible operation pairs.
+/// The caller is responsible for supplying consecutive transactions.
+pub fn Changegroup::add_batch(
+  self : Changegroup,
+  batch : Batch,
+) -> Unit raise SessionError {
+  let size = validate_batch(batch, self.remaining())
+  self.accumulate(batch, size)
+}
+
+///|
+/// Decode against the remaining limits and add atomically. Charges actual
+/// wire length, including any extra bytes in compatible varints.
+/// Pass format=Patchset for a zero-byte patchset.
+pub fn Changegroup::add_bytes(
+  self : Changegroup,
+  data : BytesView,
+  format? : Format,
+  mode~ : DecodeMode = Compatible,
+) -> Unit raise SessionError {
+  let batch = decode(data, format?, mode~, limits=self.remaining())
+  self.accumulate(batch, data.length())
+}
+
+///|
+/// First-seen table order, then first surviving row order. Empty groups
+/// disappear. Returned rows never expose the group's mutable arrays.
+pub fn Changegroup::output(self : Changegroup) -> Batch {
+  self.snapshot(copy_rows=true)
+}
+
+///|
+/// Encode the accumulated batch without exposing internal arrays.
+pub fn Changegroup::encode(self : Changegroup) -> Bytes raise SessionError {
+  self.snapshot(copy_rows=false).encode()
+}
+
+///|
+fn Changegroup::snapshot(self : Changegroup, copy_rows~ : Bool) -> Batch {
+  let tables : Array[Table] = []
+  for _, table in self.tables {
+    if table.rows.is_empty() {
+      continue
+    }
+    let changes = Array(capacity=table.rows.length())
+    for _, row in table.rows {
+      changes.push(if copy_rows { row.change.copy() } else { row.change })
+    }
+    tables.push({ raw_name: table.raw_name, pk: table.pk, changes, })
+  }
+  Batch::new(self.format.unwrap_or(Changeset), tables)
+}
+
+///|
+/// For validated batches only. Validation has already bounded the sum.
+fn count_cells(batch : Batch) -> Int32 {
+  let mut total = 0
+  for table in batch.tables {
+    for change in table.changes {
+      total += match change.op {
+        Update(old~, new~) => old.length() + new.length()
+        Insert(cells)
+        | Delete(cells)
+        | PatchUpdate(cells)
+        | PatchDelete(cells) => cells.length()
+      }
+    }
+  }
+  total
+}
+
+///|
+/// Only touched entries are staged. A newly allocated map can be populated
+/// directly because it remains private until the entire add has succeeded.
+priv struct GroupDelta[K, V] {
+  base : Map[K, V]
+  pending : Map[K, V?]?
+}
+
+///|
+fn[K : Hash + Eq, V] GroupDelta::get(self : GroupDelta[K, V], key : K) -> V? {
+  if self.pending is Some(changes) && changes.get(key) is Some(value) {
+    return value
+  }
+  self.base.get(key)
+}
+
+///|
+fn[K : Hash + Eq, V] GroupDelta::put(
+  self : GroupDelta[K, V],
+  key : K,
+  value : V?,
+) -> Unit {
+  if self.pending is Some(changes) {
+    changes[key] = value
+  } else if value is Some(v) {
+    self.base[key] = v
+  } else {
+    self.base.remove(key)
+  }
+}
+
+///|
+fn[K : Hash + Eq, V] GroupDelta::commit(self : GroupDelta[K, V]) -> Unit {
+  if self.pending is Some(changes) {
+    for key, value in changes {
+      match value {
+        Some(v) => self.base[key] = v
+        None => self.base.remove(key)
+      }
+    }
+  }
+}
+
+///|
+priv struct GroupEdit {
+  table : GroupTable
+  index : GroupDelta[Bytes, Int32]
+  rows : GroupDelta[Int32, GroupRow]
+}
+
+///|
+fn GroupEdit::new(previous : GroupTable?, input : Table) -> GroupEdit {
+  let table = match previous {
+    Some(t) => t
+    None =>
+      {
+        raw_name: input.raw_name,
+        pk: input.pk,
+        columns: input.pk_columns(),
+        index: Map([]),
+        rows: Map([]),
+      }
+  }
+  {
+    table,
+    index: {
+      base: table.index,
+      pending: if previous is None {
+        None
+      } else {
+        Some(Map([]))
+      },
+    },
+    rows: {
+      base: table.rows,
+      pending: if previous is None {
+        None
+      } else {
+        Some(Map([]))
+      },
+    },
+  }
+}
+
+///|
+fn Changegroup::accumulate(
+  self : Changegroup,
+  batch : Batch,
+  size : Int32,
+) -> Unit raise SessionError {
+  if self.format is Some(fmt) && fmt != batch.format {
+    if !batch.tables.is_empty() {
+      raise session_error(FormatMismatch, table_index=0)
+    }
+    raise session_error(FormatMismatch)
+  }
+  let edits : Map[Bytes, GroupEdit] = Map([])
+  let before = self.counts
+  let mut ordinal = before.input_changes
+  let mut cancellations = before.cancellations
+  for table_index, input in batch.tables {
+    let name = fold_name(input.raw_name)
+    let edit = edits.get_or_init(name, () => {
+      GroupEdit::new(self.tables.get(name), input)
+    })
+    if input.pk != edit.table.pk {
+      let mut col = 0
+      while col < input.pk.length() &&
+            col < edit.table.pk.length() &&
+            input.pk[col] == edit.table.pk[col] {
+        col += 1
+      }
+      raise session_error(SchemaMismatch, table_index~, column_index=col)
+    }
+    for change_index, row in input.changes {
+      if edit.add(input, row.detach(), ordinal, table_index, change_index) {
+        cancellations += 1
+      }
+      ordinal += 1
+    }
+  }
+  // From here on all operations are infallible. Previous row arrays have
+  // only been read, never used as mutable buffers during composition.
+  let mut output_tables = before.output_tables
+  let mut output_changes = before.output_changes
+  for name, edit in edits {
+    if self.tables.get(name) is Some(previous) && !previous.rows.is_empty() {
+      output_tables -= 1
+      output_changes -= previous.rows.length()
+    }
+    edit.index.commit()
+    edit.rows.commit()
+    self.tables[name] = edit.table
+    if !edit.table.rows.is_empty() {
+      output_tables += 1
+      output_changes += edit.table.rows.length()
+    }
+  }
+  self.format = Some(batch.format)
+  self.counts = {
+    input_bytes: before.input_bytes + size,
+    input_tables: before.input_tables + batch.tables.length(),
+    input_cells: before.input_cells + count_cells(batch),
+    input_changes: ordinal,
+    output_tables,
+    output_changes,
+    cancellations,
+  }
+}
+
+///|
+/// Follow a moved row by its current key. Reserve the original key too so
+/// the output cannot contain two records with overlapping identities.
+fn GroupEdit::add(
+  self : GroupEdit,
+  table : Table,
+  incoming : Change,
+  ordinal : Int32,
+  table_index : Int32,
+  change_index : Int32,
+) -> Bool raise SessionError {
+  let columns = self.table.columns
+  let key = row_key(table, incoming, columns~)
+  let (id, prior) = match self.index.get(key) {
+    Some(found) => (found, self.rows.get(found))
+    None => (ordinal, None)
+  }
+  let mut destination = key
+  let mut key_column = columns[0]
+  if incoming.op is Update(new~, ..) {
+    for i in columns {
+      if new[i] != Undefined {
+        key_column = i
+        destination = next_key(table, incoming, columns~)
+        break
+      }
+    }
+  }
+  fn conflict(column : Int32) -> SessionError {
+    session_error(
+      SequenceConflict,
+      table_index~,
+      change_index~,
+      column_index=column,
+    )
+  }
+  if destination != key &&
+    self.index.get(destination) is Some(other) &&
+    other != id {
+    raise conflict(key_column)
+  }
+  let mut original = key
+  let change = match prior {
+    None => {
+      self.index.put(key, Some(id))
+      incoming
+    }
+    Some(row) => {
+      if row.current != key {
+        raise conflict(columns[0])
+      }
+      original = row.original
+      match compose_ops(table.pk, row, incoming.op) {
+        Err(_) => raise conflict(columns[0])
+        Ok(None) => {
+          self.index.put(key, None)
+          if original != key {
+            self.index.put(original, None)
+          }
+          self.rows.put(id, None)
+          return true
+        }
+        Ok(Some(op)) =>
+          { op, indirect: row.change.indirect && incoming.indirect, }
+      }
+    }
+  }
+  if change.op is Delete(_) {
+    destination = original
+  } else if change.op is Insert(_) {
+    original = destination
+  }
+  if key != destination {
+    if key != original {
+      self.index.put(key, None)
+    }
+    self.index.put(destination, Some(id))
+  }
+  self.rows.put(
+    id,
+    Some({ original, current: destination, change, composed: prior is Some(_), }),
+  )
+  false
+}
+
+///|
+/// The second record belongs to this add and provides scratch arrays.
+/// A missing result cancels the pair. A malformed sequence is a conflict.
+fn compose_ops(pk : Bytes, first : GroupRow, second : Op) -> Result[Op?, Unit] {
+  match (first.change.op, second) {
+    (Insert(a), Update(new=b, ..)) | (Insert(a), PatchUpdate(b)) => {
+      fill_undefined(b, a)
+      Ok(Some(Insert(b)))
+    }
+    (Insert(_), Delete(_) | PatchDelete(_)) => Ok(None)
+    (Update(old=a, new=b), Update(old~, new~)) => {
+      restore_old(old, a)
+      Ok(
+        sparse_update(
+          pk,
+          old,
+          new,
+          previous=b,
+          previous_is_sparse=first.composed,
+        ),
+      )
+    }
+    (Update(old~, ..), Delete(row)) => {
+      restore_old(row, old)
+      Ok(Some(Delete(row)))
+    }
+    (Delete(old), Insert(new)) => Ok(sparse_update(pk, old.copy(), new))
+    (PatchUpdate(a), PatchUpdate(b)) => {
+      fill_undefined(b, a)
+      Ok(Some(PatchUpdate(b)))
+    }
+    (PatchUpdate(_), PatchDelete(_)) => Ok(Some(second))
+    // SQLite 3.53.4 sessionChangeMerge keeps the entire new record here.
+    (PatchDelete(_), Insert(row)) => Ok(Some(PatchUpdate(row)))
+    _ => Err(())
+  }
+}
+
+///|
+fn fill_undefined(row : Array[Cell], fallback : Array[Cell]) -> Unit {
+  for col, cell in row {
+    if cell is Undefined {
+      row[col] = fallback[col]
+    }
+  }
+}
+
+///|
+fn restore_old(row : Array[Cell], earlier : Array[Cell]) -> Unit {
+  for col, cell in earlier {
+    if cell != Undefined {
+      row[col] = cell
+    }
+  }
+}
+
+///|
+/// Only exact stored equality can erase a column. Never remove an old key.
+fn sparse_update(
+  pk : Bytes,
+  old : Array[Cell],
+  new : Array[Cell],
+  previous? : Array[Cell],
+  previous_is_sparse~ : Bool = false,
+) -> Op? {
+  let mut changed = false
+  for col in 0..<new.length() {
+    if new[col] is Undefined && previous is Some(values) {
+      new[col] = values[col]
+      // A composed UPDATE has already removed equal values. Rechecking a
+      // large untouched BLOB on every later edit could cost quadratic time.
+      if previous_is_sparse {
+        if new[col] != Undefined {
+          changed = true
+        }
+        continue
+      }
+    }
+    if new[col] == old[col] {
+      new[col] = Undefined
+      if pk[col] == 0 {
+        old[col] = Undefined
+      }
+    } else if new[col] != Undefined {
+      changed = true
+    }
+  }
+  if changed {
+    Some(Update(old~, new~))
+  } else {
+    None
+  }
+}

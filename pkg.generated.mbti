@@ -71,6 +71,7 @@ pub fn Cell::as_double(Self) -> Double?
 pub fn Cell::as_string(Self) -> String?
 pub fn Cell::as_string_lossy(Self) -> String
 pub fn Cell::blob(Bytes) -> Self
+pub fn Cell::compare_storage(Self, Self) -> Int32
 pub fn Cell::detach(Self) -> Self
 pub fn Cell::int(Int64) -> Self
 pub fn Cell::real(Double) -> Self
@@ -85,6 +86,28 @@ pub(all) struct Change {
 pub fn Change::copy(Self) -> Self
 pub fn Change::detach(Self) -> Self
 pub impl Show for Change
+
+#derive(Eq, @debug.Debug)
+type Changegroup
+pub fn Changegroup::add_batch(Self, Batch) -> Unit raise SessionError
+pub fn Changegroup::add_bytes(Self, BytesView, format? : Format, mode? : DecodeMode) -> Unit raise SessionError
+pub fn Changegroup::encode(Self) -> Bytes raise SessionError
+pub fn Changegroup::new(limits? : Limits) -> Self
+pub fn Changegroup::output(Self) -> Batch
+pub fn Changegroup::stats(Self) -> ChangegroupStats
+pub impl Show for Changegroup
+
+#derive(Eq, @debug.Debug)
+pub struct ChangegroupStats {
+  input_bytes : Int32
+  input_tables : Int32
+  input_cells : Int32
+  input_changes : Int32
+  output_tables : Int32
+  output_changes : Int32
+  cancellations : Int32
+}
+pub impl Show for ChangegroupStats
 
 #derive(Eq, @debug.Debug)
 pub(all) enum DecodeMode {
