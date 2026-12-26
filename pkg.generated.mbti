@@ -28,6 +28,8 @@ pub struct Batch {
   tables : Array[Table]
 }
 pub fn Batch::detach(Self) -> Self
+#as_free_fn
+pub fn Batch::encode(Self) -> Bytes raise SessionError
 pub fn Batch::new(Format, Array[Table]) -> Self
 pub impl Show for Batch
 
