@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — Unreleased
+## 0.1.0 — 2026-12-27
 
 - Read and write SQLite Session changesets and patchsets in pure MoonBit. Support compatible and strict decoding, structural warnings, typed errors and input budgets.
 - Preserve raw TEXT bytes, floating-point bit patterns and original primary-key ordinals. Invert changesets, project patchsets and measure the lost old values.
