@@ -61,21 +61,20 @@ jobs:
           578dae6dfa7abb5d2a3e7c5072457daeacfeb0ae025623a987a576d43cc10e74  sdk.tar.gz
           29b5deb23d0deee17dfac59f71a68e74df41d5c6fc3a94a8029a50404c88c5e8  core.tar.gz
           SHA256
-          sdk="${RUNNER_TEMP:?}/moonbit"
-          rm -rf "$sdk" && mkdir -p "$sdk"
-          tar -xzf sdk.tar.gz -C "$sdk"
-          tar -xzf core.tar.gz -C "$sdk/lib"
-          ln -sfn moon "$sdk/bin/moonx"
-          chmod +x "$sdk/bin/"* "$sdk/bin/internal/tcc"
-          echo "$sdk/bin" >> "$GITHUB_PATH"
-          export PATH="$sdk/bin:$PATH"
-          export MOON_HOME="$RUNNER_TEMP/moon-home"
+          export MOON_HOME="${RUNNER_TEMP:?}/moonbit"
+          rm -rf "$MOON_HOME" && mkdir -p "$MOON_HOME"
+          tar -xzf sdk.tar.gz -C "$MOON_HOME"
+          tar -xzf core.tar.gz -C "$MOON_HOME/lib"
+          ln -sfn moon "$MOON_HOME/bin/moonx"
+          chmod +x "$MOON_HOME/bin/"* "$MOON_HOME/bin/internal/tcc"
+          echo "$MOON_HOME/bin" >> "$GITHUB_PATH"
+          export PATH="$MOON_HOME/bin:$PATH"
           echo "MOON_HOME=$MOON_HOME" >> "$GITHUB_ENV"
           moon version --all | tee versions.txt
           grep -Eq '^moon 0\.1\.20261218 ' versions.txt
           grep -Eq '^moonc v1\.0\.0-rc3\+59b6157b9 ' versions.txt
           gcc --version
-          moon -C "$sdk/lib/core" bundle --warn-list -a --all --frozen
+          moon -C "$MOON_HOME/lib/core" bundle --warn-list -a --all --frozen
 
       - name: Check formatting, generated interfaces and both README files
         run: |
