@@ -1,0 +1,6 @@
+import {
+  "newtype-star/session_oracle" @runner,
+  "moonbitlang/core/encoding/base64",
+}
+
+pkgtype(kind: "executable")

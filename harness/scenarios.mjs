@@ -159,7 +159,7 @@ const chainDDL = `
   CREATE TABLE q(k, a, tenant, b, shard, c, PRIMARY KEY(shard,k,tenant)) WITHOUT ROWID;
   CREATE TABLE n(k PRIMARY KEY, a, b, c);`
 
-function chain(index, rng) {
+export function chain(index, rng) {
   const steps = 2 + index % 5
   const sql = Array(steps).fill('')
   let setup = chainDDL
@@ -273,7 +273,7 @@ const reversed = {
   UpdateDelete: 'DeleteUpdate', DeleteUpdate: 'UpdateDelete'
 }
 
-function branches(index, rng) {
+export function branches(index, rng) {
   const label = branchCases[index % branchCases.length]
   const schema = `
     CREATE TABLE t(k, a, tenant, b, shard, c, d, PRIMARY KEY(shard,k,tenant)) WITHOUT ROWID;

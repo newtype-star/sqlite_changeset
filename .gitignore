@@ -5,4 +5,5 @@ coverage/
 *.profraw
 *.tmp
 examples/inspector/engine.js
+/harness/runner/replay/corpus.mbt
 .DS_Store

@@ -7,6 +7,8 @@ import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { database, capture } from './sqlite.mjs'
 import { diff, changegroup, conflict } from './scenarios.mjs'
+import { stream, fuzz, shrink } from './robustness.mjs'
+import { cross } from './cross.mjs'
 
 const cwd = join(import.meta.dirname, 'runner')
 let loaded
@@ -107,18 +109,21 @@ function positive(raw, fallback) {
 async function main() {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
-    options: { seed: { type: 'string' }, cases: { type: 'string' } }
+    options: { seed: { type: 'string' }, cases: { type: 'string' },
+      hex: { type: 'string' }, error: { type: 'string' }, strict: { type: 'boolean' },
+      native: { type: 'boolean' } }
   })
   const [suite] = positionals
-  const suites = { diff, changegroup, conflict }
+  const suites = { diff, changegroup, conflict, stream, fuzz, shrink, cross }
   assert(positionals.length === 1 && Object.hasOwn(suites, suite),
-    'usage: node harness/oracle.mjs diff|changegroup|conflict [--seed N] [--cases N]')
+    'usage: node harness/oracle.mjs diff|changegroup|conflict|stream|fuzz|shrink|cross [--seed N] [--cases N] [--native]')
   const seed = positive(values.seed, 39)
   const cases = values.cases ? positive(values.cases) : undefined
   console.log(JSON.stringify(environment()))
   const api = await loadApi()
   const start = performance.now()
-  const result = suites[suite](api, cases, seed)
+  const result = suite === 'cross' ? cross(api, frames, seed, values.native)
+    : suite === 'shrink' ? shrink(api, values) : suites[suite](api, cases, seed)
   console.log(JSON.stringify({ suite, ...result, elapsedMs: Math.round(performance.now() - start) }))
 }
 

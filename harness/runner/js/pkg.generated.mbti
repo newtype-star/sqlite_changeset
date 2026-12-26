@@ -8,6 +8,10 @@ pub fn group(Bytes, Bool) -> Bytes
 
 pub fn merge(Bytes, Bytes, String, Bool) -> Bytes
 
+pub fn probe(Bytes, Bytes, Bool, Int32, Int32, Int32, Int32) -> String
+
+pub fn replay(Bytes) -> Bytes
+
 // Errors
 
 // Types and methods
