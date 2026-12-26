@@ -1,0 +1,150 @@
+// Generated file, DON'T EDIT IT
+package "newtype-star/sqlite_changeset"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn detect_format(BytesView) -> Format?
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror SessionError {
+  SessionError(code~ : ErrorCode, offset~ : Int32?, table_index~ : Int32?, change_index~ : Int32?, column_index~ : Int32?, stream_offset~ : Int64?)
+}
+pub fn SessionError::change_index(Self) -> Int32?
+pub fn SessionError::code(Self) -> ErrorCode
+pub fn SessionError::column_index(Self) -> Int32?
+pub fn SessionError::offset(Self) -> Int32?
+pub fn SessionError::stream_offset(Self) -> Int64?
+pub fn SessionError::table_index(Self) -> Int32?
+pub impl Show for SessionError
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub struct Batch {
+  format : Format
+  tables : Array[Table]
+}
+pub fn Batch::detach(Self) -> Self
+pub fn Batch::new(Format, Array[Table]) -> Self
+pub impl Show for Batch
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Budget {
+  TotalBytes
+  Columns
+  Cells
+  Tables
+}
+pub impl Show for Budget
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Cell {
+  Undefined
+  Null
+  Integer(Int64)
+  RealBits(UInt64)
+  Text(BytesView)
+  Blob(BytesView)
+}
+pub fn Cell::as_double(Self) -> Double?
+pub fn Cell::as_string(Self) -> String?
+pub fn Cell::as_string_lossy(Self) -> String
+pub fn Cell::blob(Bytes) -> Self
+pub fn Cell::detach(Self) -> Self
+pub fn Cell::int(Int64) -> Self
+pub fn Cell::real(Double) -> Self
+pub fn Cell::text(String) -> Self raise SessionError
+pub impl Show for Cell
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Change {
+  indirect : Bool
+  op : Op
+}
+pub fn Change::copy(Self) -> Self
+pub fn Change::detach(Self) -> Self
+pub impl Show for Change
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ErrorCode {
+  InvalidLimits(Budget)
+  LimitExceeded(Budget, Int32, Int32)
+  UnexpectedEof
+  NonCanonicalVarint
+  VarintOverflow
+  InvalidHeader
+  FormatMismatch
+  InvalidColumns
+  InvalidName
+  InvalidText
+  InvalidPrimaryKey
+  EmptyGroup
+  InvalidOperation
+  InvalidIndirect
+  InvalidTag
+  WrongWidth
+  InvalidKey
+  InvalidField
+  InvalidUpdate
+  ExpectedChangeset
+  StreamClosed
+  SchemaMismatch
+  SequenceConflict
+  MergeConflict
+}
+pub impl Show for ErrorCode
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Format {
+  Changeset
+  Patchset
+}
+pub impl Show for Format
+
+#derive(Eq, @debug.Debug)
+pub struct Limits {
+  max_bytes : Int32
+  max_columns : Int32
+  max_cells : Int32
+  max_tables : Int32
+}
+pub fn Limits::default() -> Self
+pub fn Limits::new(max_bytes? : Int32, max_columns? : Int32, max_cells? : Int32, max_tables? : Int32) -> Self
+pub fn Limits::unlimited() -> Self
+pub fn Limits::validate(Self) -> Unit raise SessionError
+pub impl Default for Limits
+pub impl Show for Limits
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Op {
+  Insert(Array[Cell])
+  Delete(Array[Cell])
+  Update(old~ : Array[Cell], new~ : Array[Cell])
+  PatchDelete(Array[Cell])
+  PatchUpdate(Array[Cell])
+}
+pub impl Show for Op
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Table {
+  raw_name : Bytes
+  pk : Bytes
+  changes : Array[Change]
+}
+pub fn Table::column_count(Self) -> Int32
+pub fn Table::detach(Self) -> Self
+pub fn Table::from_raw(Bytes, pk~ : Bytes, changes? : Array[Change]) -> Self raise SessionError
+pub fn Table::is_pk(Self, Int32) -> Bool
+pub fn Table::name_lossy(Self) -> String
+pub fn Table::name_utf8(Self) -> String?
+pub fn Table::new(String, column_count~ : Int32, pk_columns~ : Array[Int32], changes? : Array[Change]) -> Self raise SessionError
+pub fn Table::pk_columns(Self) -> Array[Int32]
+pub fn Table::pk_order(Self) -> Array[Int32]
+pub impl Show for Table
+
+// Type aliases
+
+// Traits

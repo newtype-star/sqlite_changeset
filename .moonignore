@@ -1,0 +1,12 @@
+*
+!/moon.mod
+!/moon.pkg
+!/README.md
+!/README.mbt.md
+!/LICENSE
+!/CHANGELOG.md
+!/pkg.generated.mbti
+!/*.mbt
+/codec_bench_test.mbt
+!/docs/
+!/docs/*.md
