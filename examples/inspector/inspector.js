@@ -127,8 +127,10 @@ function start({ sqlite, samples }) {
     }
     box.querySelector("textarea").setAttribute("aria-invalid", String(Boolean(error)));
     feedback.classList.toggle("error", Boolean(error));
+    const format = data?.bytes === 0 && mode !== "inspect"
+      ? "Empty · format inferred" : data?.patch === null ? "P · Patchset" : "T · Changeset";
     feedback.textContent = error || (data
-      ? `${data.patch === null ? "P · Patchset" : "T · Changeset"} · ${data.bytes} B · ${count(data.changes, "change")}`
+      ? `${format} · ${data.bytes} B · ${count(data.changes, "change")}`
       : "Waiting for input");
     return error ? null : data;
   }
@@ -157,7 +159,14 @@ function start({ sqlite, samples }) {
       return;
     }
     const action = mode === "merge" ? policy.value : "sequence";
-    const report = JSON.parse(combineSessions(a.input, b.input, action));
+    let report;
+    try {
+      report = JSON.parse(combineSessions(a.input, b.input, action));
+    } catch (error) {
+      status.textContent = "Could not combine inputs. " + error.message;
+      status.className = "error";
+      return;
+    }
     if (report.error) {
       status.textContent = report.error;
       status.className = "error";
@@ -176,7 +185,7 @@ function start({ sqlite, samples }) {
       } else {
         const line = node("div", "", "line download");
         line.append(node("h3", `${count(total, "change")} · ${result.hex.length / 2} B`),
-          download("Download result", result.hex, mode + (a.patch === null && b.patch === null ? ".changeset" : ".patchset")));
+          download("Download result", result.hex, mode + "." + result.format));
         view.append(line);
         showTables(view, result.tables);
       }
@@ -222,8 +231,19 @@ async function fileText(file) {
   if (file.size > 262144) throw Error("File exceeds 256 KiB.");
   if (!file.size) return "0x";
   const raw = new Uint8Array(await file.arrayBuffer());
-  if (raw[0] !== 0x54 && raw[0] !== 0x50) {
-    return new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  if (!/\.(changeset|patchset|bin)$/i.test(file.name)) {
+    let text;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+    } catch {
+      // Invalid UTF-8 can still be a Session file.
+    }
+    // Ambiguous ASCII bytes (e.g. "AB") stay intact without a text hint or T/P header.
+    if (text != null && (/\.(hex|txt)$/i.test(file.name) || /^text\//i.test(file.type) ||
+        /^(0x|54|50)|\s/i.test(text))) {
+      const hex = text.replace(/\s+/g, "").replace(/^0x/i, "");
+      if (/^(?:[0-9a-f]{2})*$/i.test(hex)) return hex || "0x";
+    }
   }
   if (raw.length > 65536) throw Error("Binary input exceeds 64 KiB.");
   return Array.from(raw, n => n.toString(16).padStart(2, "0")).join("");
@@ -231,12 +251,16 @@ async function fileText(file) {
 
 function count(n, name) { return n + " " + name + (n === 1 ? "" : "s"); }
 
+// Make direction overrides visible in both text and accessible table names.
+function visibleText(text) {
+  return text.replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g,
+    char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 function node(tag, text = "", cls = "") {
   const element = document.createElement(tag);
   element.className = cls;
-  // Make direction overrides visible even in quoted text from an unknown file.
-  element.textContent = text.replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g,
-    char => "\\u" + char.charCodeAt(0).toString(16));
+  element.textContent = visibleText(text);
   return element;
 }
 
@@ -270,6 +294,7 @@ function projection(data) {
 }
 
 function tableView(box, caption, headers, cls = "") {
+  caption = visibleText(caption);
   const scroll = node("div", "", "scroll");
   scroll.tabIndex = 0;
   scroll.setAttribute("role", "region");
@@ -356,21 +381,27 @@ function compare(box, report) {
       tr.append(finding);
       for (const side of ["local", "remote"]) {
         const data = report[side][decision[side + "Table"]];
-        const row = data.rows[decision[side + "Row"]], td = tr.insertCell();
+        const index = decision[side + "Row"], row = data.rows[index], td = tr.insertCell();
         if (!row) {
           td.append(node("span", `${data.pk.length} columns · PK [${data.pk.join(", ")}]`));
           continue;
         }
-        td.append(node("span", row.op + " #" + decision[side + "Row"], "op " + row.op));
-        data.pk.forEach((key, col) => {
-          if (decision.column != null && col !== decision.column && !key) return;
-          if (row.before[col] == null && row.after[col] == null) return;
-          const line = node("div");
-          line.append(node("span", "C" + col + (key ? " · PK" + key : ""), "meta"));
-          values(line, row, col, key);
-          td.append(line);
-        });
+        compareRow(td, data, index, decision.column);
+        if (row.replacement) compareRow(td, data, index + 1, decision.column);
       }
     }
   }
+}
+
+function compareRow(td, data, index, column) {
+  const row = data.rows[index];
+  td.append(node("span", row.op + " #" + index, "op " + row.op));
+  data.pk.forEach((key, col) => {
+    if (column != null && col !== column && !key) return;
+    if (row.before[col] == null && row.after[col] == null) return;
+    const line = node("div");
+    line.append(node("span", "C" + col + (key ? " · PK" + key : ""), "meta"));
+    values(line, row, col, key);
+    td.append(line);
+  });
 }

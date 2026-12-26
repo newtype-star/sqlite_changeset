@@ -16,6 +16,7 @@ const inspect = hex => JSON.parse(globalThis.inspectSession(bytes(hex)));
 const combine = ([, a, b], mode) => JSON.parse(globalThis.combineSessions(bytes(a), bytes(b), mode));
 
 function apply(response) {
+  assert.equal(response.result.format, "changeset");
   const db = database();
   assert.equal(db.applyChangeset(bytes(response.result.hex)), true);
   const row = db.prepare("SELECT title, priority, hex(cover) FROM notes WHERE id=7").get();
@@ -39,8 +40,12 @@ assert.deepEqual(labels.tables[0].rows.find(row => row.op === "DELETE").before, 
 assert.match(inspect("54").error, /UnexpectedEof/);
 const patch = samples.inspect[3][1];
 for (const mode of ["sequence", "abort"]) {
-  assert.equal(combine(["", "", patch], mode).result.hex, patch);
-  assert.equal(combine(["", patch, ""], mode).result.hex, patch);
+  for (const [a, b] of [["", patch], [patch, ""]]) {
+    const result = combine(["", a, b], mode).result;
+    assert.equal(result.hex, patch);
+    assert.equal(result.format, "patchset");
+  }
+  assert.equal(combine(["", "", ""], mode).result.format, "changeset");
 }
 assert.deepEqual(apply(combine(samples.sequence[0], "sequence")), ["Atlas", 1, "00FF"]);
 assert.equal(combine(samples.sequence[1], "sequence").result.hex, "");

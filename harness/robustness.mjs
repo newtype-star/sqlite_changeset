@@ -137,7 +137,8 @@ function parseHex(value) {
 export function fuzz(api, cases = 10000, seed = 39) {
   const corpus = [...fixtures().filter(p => p.length < 8192), update,
     ...fixedErrors.map(([s]) => hex(s))]
-  const stats = { cases, seed, prefixes: 0, accepted: 0, rejected: 0, byCode: {} }
+  const prefixesByMode = { compatible: 0, strict: 0 }
+  const stats = { cases, seed, prefixes: 0, prefixesByMode, accepted: 0, rejected: 0, byCode: {} }
   function check(bytes, options, index) {
     let outcome
     try {
@@ -159,7 +160,12 @@ export function fuzz(api, cases = 10000, seed = 39) {
   }
   for (const src of corpus.filter(p => p.length < 256)) {
     for (let n = 0; n <= src.length; n++) {
-      check(src.subarray(0, n), { strict: false }, 'prefix-' + stats.prefixes++)
+      const prefix = src.subarray(0, n)
+      for (const strict of [false, true]) {
+        const mode = strict ? 'strict' : 'compatible'
+        check(prefix, { strict }, mode + '-prefix-' + prefixesByMode[mode]++)
+        stats.prefixes++
+      }
     }
   }
   for (let i = 0; i < cases; i++) {
@@ -183,6 +189,7 @@ export function fuzz(api, cases = 10000, seed = 39) {
     }
     check(bytes, { strict: !!rng(2), sizes: pattern(rng), limits }, i)
   }
+  assert.equal(prefixesByMode.compatible, prefixesByMode.strict)
   assert.equal(stats.accepted + stats.rejected, stats.prefixes + cases)
   return stats
 }

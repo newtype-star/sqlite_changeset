@@ -18,13 +18,17 @@ The separate `runner/moon.mod` uses `runner/moon.work` to resolve the module at 
 | --- | --- | --- |
 | `diff` | 3,000 plans | T and P round trips, T projection, reverse SQL where defined, exact database state and exceptional SQLite behavior |
 | `changegroup` | 2,000 transaction chains | All nine operation pairs, SQL vs sequential apply vs grouped apply in both formats, T rollback, typed key replacements |
-| `conflict` | 330 pairs | Eleven scenarios, both branch orders, both formats and all policies, plus schema mismatches |
+| `conflict` | 330 pairs across 11 scenarios, plus 12 fixed pairs | Conflict and resolution coordinates, both orders and all policies, SQLite replay and T rollback |
 | `stream` | 37 fixed packets, 16 faults, 256 large packets and their truncations | Event order, record contents, global offsets and exact diagnostics for arbitrary splits |
-| `fuzz` | 10,000 perturbations plus all prefixes of small samples | Canonical idempotence, double inversion, projection size, scan and stream agreement, budget errors |
+| `fuzz` | 10,000 perturbations plus 1,125 prefixes per mode | Canonical idempotence, double inversion, projection size, scan and stream agreement, budget errors |
 | `shrink` | A deliberately damaged packet | Delta debugging followed by a deletion-minimality check |
 | `cross` | 275 commands | Each complete result frame must equal the JS result on wasm and wasm-gc. Use `--native` for a fourth backend. |
 
 Use `--cases N --seed N` on the first five commands to vary the workload. Seed 39 is the default. Each scenario has its own deterministic generator. Both accepted and rejected perturbations count as successful checks when the invariants hold. Ordinary fuzz input never goes through SQLite's C parser.
+
+`conflict` checks the full `analyze_conflicts` report and every successful merge report. Each entry includes the kind, both normalized table and row positions, and the column. Rejected merges must identify the first conflict on the local branch. The fixed pairs cover schema and existence conflicts, baseline contradictions, key replacements and the physical row after a replacement. Four pairs specifically test T old values. All other pairs run in both T and P.
+
+`fuzz` tries every prefix, including the empty and complete packet, for each sample shorter than 256 bytes. The JSON output counts Compatible and Strict separately in `prefixesByMode`. The 2,250 prefix checks are independent of `--cases`.
 
 For example, `node harness/oracle.mjs shrink --hex 54010174001200ff0000 --error InvalidTag` keeps the requested code. Add `--strict` to use strict decoding. The exported `ddmin` takes a synchronous reproducer. A reduction is one-byte deletion-minimal, not necessarily globally shortest.
 

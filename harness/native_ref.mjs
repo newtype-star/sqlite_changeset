@@ -20,9 +20,18 @@ function compile(dir, work) {
     assert.equal(hash, digest, file)
   }
   const exe = join(work, 'sqlite_ref')
-  execFileSync('gcc', [
+  const flags = [
     '-std=gnu11', '-O1', '-DSQLITE_ENABLE_SESSION', '-DSQLITE_ENABLE_PREUPDATE_HOOK',
-    '-I', dir, join(import.meta.dirname, 'sqlite_ref.c'), join(dir, 'sqlite3.c'),
+    '-I', dir
+  ]
+  // A forced short read checks the adapter's error path without passing
+  // malformed data to SQLite. Unused reference entry points are discarded.
+  const probe = join(work, 'short_read')
+  execFileSync('gcc', [...flags, '-ffunction-sections', '-Wl,--gc-sections',
+    join(import.meta.dirname, 'short_read_test.c'), '-o', probe], { stdio: 'inherit' })
+  execFileSync(probe, [join(dir, 'sqlite3.h')], { stdio: 'inherit' })
+  execFileSync('gcc', [
+    ...flags, join(import.meta.dirname, 'sqlite_ref.c'), join(dir, 'sqlite3.c'),
     '-pthread', '-ldl', '-lm', '-o', exe
   ], { stdio: 'inherit' })
   return (op, inputs) => {

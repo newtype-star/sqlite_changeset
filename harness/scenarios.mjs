@@ -348,7 +348,18 @@ const branchCases = [
 const policies = ['AbortOnConflict', 'PreferLocal', 'PreferRemote']
 const reversed = {
   AbortOnConflict: 'AbortOnConflict', PreferLocal: 'PreferRemote', PreferRemote: 'PreferLocal',
-  UpdateDelete: 'DeleteUpdate', DeleteUpdate: 'UpdateDelete'
+  UpdateDelete: 'DeleteUpdate', DeleteUpdate: 'UpdateDelete',
+  InsertUpdate: 'UpdateInsert', UpdateInsert: 'InsertUpdate',
+  InsertDelete: 'DeleteInsert', DeleteInsert: 'InsertDelete'
+}
+
+// Each branch location is [table index, physical row in normalized output].
+function decision(kind, column = null, local = [0, 0], remote = [0, 0]) {
+  return { kind, column, local, remote }
+}
+
+function reverseDecision({ kind, column, local, remote }) {
+  return decision(reversed[kind] ?? kind, column, remote, local)
 }
 
 export function branches(index, rng) {
@@ -371,23 +382,25 @@ export function branches(index, rng) {
   const setup = schema + (label.endsWith('Insert') ? '' :
     add("'base a'", "'base b'", "'base c'", "'base d'"))
   let left, right
-  let kinds = []
+  const conflicts = [], resolved = []
   let bothUpdates = false
   switch (label) {
     case 'InsertInsert':
     case 'IdenticalInsert':
       left = add(x, y, l, r)
       right = add(label === 'InsertInsert' ? other : x, y, l, r)
-      if (label === 'InsertInsert') kinds = [label]
+      if (label === 'InsertInsert') conflicts.push(decision(label))
+      else resolved.push(decision(label))
       break
     case 'ConvergentDelete':
       left = right = del
+      resolved.push(decision(label))
       break
     case 'UpdateDelete':
     case 'DeleteUpdate':
       left = label === 'UpdateDelete' ? edit('a=' + x) : del
       right = label === 'DeleteUpdate' ? edit('b=' + y) : del
-      kinds = [label]
+      conflicts.push(decision(label))
       break
     case 'DistinctKeys':
       left = right = ''
@@ -399,18 +412,24 @@ export function branches(index, rng) {
       const lc = 'c=' + l, rd = 'd=' + r
       left = edit(`a=${x},${lc}`)
       right = edit(`a=${other},${rd}`)
-      if (label === 'DisjointUpdateAutoMerged') right = edit(`b=${y},${rd}`)
-      if (label === 'ConvergentUpdateColumn') right = edit(`a=${x},${rd}`)
-      if (label === 'UpdateUpdateColumn') kinds = [label]
+      if (label === 'DisjointUpdateAutoMerged') {
+        right = edit(`b=${y},${rd}`)
+        resolved.push(decision(label))
+      }
+      if (label === 'ConvergentUpdateColumn') {
+        right = edit(`a=${x},${rd}`)
+        resolved.push(decision(label, 1))
+      }
+      if (label === 'UpdateUpdateColumn') conflicts.push(decision(label, 1))
       if (label === 'TwoConflictingColumns') {
         left = edit(`a=${x},b=${y},${lc}`)
         right = edit(`a=${other},b=${changed(rng, y)},${rd}`)
-        kinds = ['UpdateUpdateColumn', 'UpdateUpdateColumn']
+        conflicts.push(decision('UpdateUpdateColumn', 1), decision('UpdateUpdateColumn', 3))
       }
       if (label === 'IntegerVsReal') {
         left = edit('a=1,' + lc)
         right = edit('a=1.0,' + rd)
-        kinds = ['UpdateUpdateColumn']
+        conflicts.push(decision('UpdateUpdateColumn', 1))
       }
     }
   }
@@ -419,15 +438,22 @@ export function branches(index, rng) {
     return state(setup + sideL + sideR + (bothUpdates ? lose : '') + win)
   }
   return {
-    label, setup, expected, kinds,
+    label, setup, expected, conflicts, resolved,
     local: capture(setup, left + sideL),
     remote: capture(setup, right + sideR)
   }
 }
 
+function rejection({ kind, local: [table, row], column }) {
+  const code = kind === 'SchemaMismatch' ? 'SchemaMismatch' : 'MergeConflict'
+  return { message: code + ' table[' + table + ']' +
+    (row === null ? '' : ' change[' + row + ']') +
+    (column === null ? '' : ' column[' + column + ']') }
+}
+
 function verifyBranches(api, sample) {
-  const { label, kinds, setup, local, remote, expected } = sample
-  const before = state(setup)
+  const { label, setup, local, remote, expected } = sample
+  const before = expected && state(setup)
   if (label === 'DisjointUpdateAutoMerged' || label === 'DistinctKeys') {
     // The two live replicas can exchange independent edits directly.
     const converged = expected('AbortOnConflict')
@@ -440,28 +466,108 @@ function verifyBranches(api, sample) {
       }
     }
   }
-  for (const policy of policies) {
-    const abort = policy === 'AbortOnConflict' && kinds.length > 0
-    const after = abort ? undefined : expected(policy)
-    for (const fmt of ['t', 'p']) {
-      for (const swap of [false, true]) {
-        const merge = () => swap
-          ? api.merge(remote[fmt], local[fmt], reversed[policy], fmt === 'p')
-          : api.merge(local[fmt], remote[fmt], policy, fmt === 'p')
-        if (abort) {
-          assert.throws(merge, /MergeConflict/)
+  const after = {}
+  for (const fmt of sample.formats ?? ['t', 'p']) {
+    const { conflicts = [], resolved = [] } = fmt === 'p' && sample.patchReport ? sample.patchReport : sample
+    for (const swap of [false, true]) {
+      const [a, b] = swap ? [remote, local] : [local, remote]
+      const merge = policy => api.merge(a[fmt], b[fmt], policy, fmt === 'p')
+      const wanted = {
+        conflicts: swap ? conflicts.map(reverseDecision) : conflicts,
+        resolved: swap ? resolved.map(reverseDecision) : resolved
+      }
+      const check = ({ conflicts, resolved }) => assert.deepEqual({ conflicts, resolved }, wanted,
+        fmt + (swap ? ' reversed' : ' forward'))
+      check(merge('Analyze'))
+      for (const policy of policies) {
+        const run = () => merge(swap ? reversed[policy] : policy)
+        // A contradictory baseline has no SQL outcome under any policy.
+        if (!expected || (policy === 'AbortOnConflict' && conflicts.length)) {
+          assert.throws(run, rejection(wanted.conflicts[0]))
           continue
         }
-        const result = merge()
-        assert.deepEqual(result.kinds, kinds.map(k => swap ? reversed[k] ?? k : k))
-        assert.equal(result.disjoint, Number(label === 'DisjointUpdateAutoMerged'))
-        assert.equal(result.identical, Number(label === 'IdenticalInsert'))
-        assert.equal(result.deletes, Number(label === 'ConvergentDelete'))
+        const result = run()
+        check(result)
+        after[policy] ??= expected(policy)
         const rollback = fmt === 't' ? { before, inverse: api.codec(result.bytes, false).inverse } : null
-        replay(setup, result.bytes, after, rollback)
+        replay(setup, result.bytes, after[policy], rollback)
       }
     }
   }
+}
+
+// Independent SQLite sessions keep DELETE and INSERT visible to the group.
+function concatenate(...pairs) {
+  const join = fmt => Buffer.concat(pairs.map(pair => pair[fmt]))
+  return { t: join('t'), p: join('p') }
+}
+
+function conflictBoundaries(check) {
+  const [{ schema, setup, result, add, edit, equivalent, log }] = replacements()
+  const [del, fresh] = log
+  const replacement = concatenate(del, fresh)
+  const side = 'CREATE TABLE side(k PRIMARY KEY);'
+  const seed = 'INSERT INTO side VALUES(1);'
+  const unrelated = capture(side, seed)
+  check('schema', {
+    local: concatenate(unrelated, capture('CREATE TABLE t(k PRIMARY KEY,v)', 'INSERT INTO t VALUES(1,2)')),
+    remote: capture('CREATE TABLE T(k,v PRIMARY KEY)', 'INSERT INTO T VALUES(1,2)'),
+    conflicts: [decision('SchemaMismatch', 0, [1, null], [0, null])]
+  })
+  // Reversing each pair also checks UpdateInsert and DeleteInsert.
+  check('insert-update', { local: add, remote: edit, conflicts: [decision('InsertUpdate')] })
+  check('insert-delete', { local: add, remote: del, conflicts: [decision('InsertDelete')] })
+  check('replacement-delete', {
+    setup, local: replacement, remote: del, conflicts: [decision('UpdateDelete')],
+    expected: policy => state(policy === 'PreferRemote' ? schema : result)
+  })
+
+  // A replacement occupies two positions in the normalized table. The next
+  // row has a disputed column and a convergent column at the same time.
+  const extra = "INSERT INTO t VALUES(9,1,x'7f',2);"
+  const change = a => update('t', 'k=9', 'a=' + a + ',b=7')
+  check('after-replacement', {
+    setup: setup + side + extra,
+    local: concatenate(unrelated, replacement, capture(schema + extra, change(4))),
+    remote: capture(schema + extra, change(5)),
+    conflicts: [decision('UpdateUpdateColumn', 1, [1, 2])],
+    resolved: [decision('ConvergentUpdateColumn', 3, [1, 2])],
+    expected: policy => state(result + side + seed + extra + change(policy === 'PreferRemote' ? 5 : 4))
+  })
+
+  // Compare supplied T old values by storage class. The opposing branches
+  // disagree on INTEGER 1 versus REAL 1.0 at a non-key or key column.
+  const mismatch = column => [decision('BaselineMismatch', column)]
+  const contradictory = (name, local, remote, column) =>
+    check(name, { local, remote, formats: ['t'], conflicts: mismatch(column) })
+  contradictory('old-value', edit, capture(setup + 'UPDATE t SET a=1.0', 'UPDATE t SET a=4'), 1)
+  contradictory('old-key-updates', edit, capture(result, 'UPDATE t SET b=4'), 0)
+  contradictory('old-key-deletes', del, capture(result, 'DELETE FROM t'), 0)
+  contradictory('old-key-replacement', replacement, equivalent, 0)
+
+  // For P, two replacements still supply both original composite keys.
+  // Each INSERT supplies all non-key columns, including unchanged values.
+  const row = (k, shard) => insert('t', [k, 1, shard, 2])
+  const initial = row('0', '1'), plus = row('0.0', '1'), minus = row('-0.0', '1')
+  const other = row('0', '1.0')
+  const replace = (before, after) => concatenate(
+    capture(schema + before, 'DELETE FROM t'), capture(schema, after))
+  const local = replace(initial, plus)
+  const resolved = [decision('ConvergentUpdateColumn', 1), decision('ConvergentUpdateColumn', 3)]
+  const conflicts = [decision('UpdateUpdateColumn', 0)]
+  check('different-zero-signs', {
+    setup: schema + initial, local, remote: replace(initial, minus),
+    conflicts, patchReport: { conflicts, resolved },
+    expected: policy => state(schema + (policy === 'PreferRemote' ? minus : plus))
+  })
+  check('independent-key-columns', {
+    setup: schema + initial, local, remote: replace(initial, other),
+    resolved: [decision('DisjointUpdateAutoMerged')], patchReport: { resolved },
+    expected: () => state(schema + row('0.0', '1.0'))
+  })
+  check('different-original-keys', {
+    local, remote: replace(other, initial), conflicts: mismatch(2)
+  })
 }
 
 export function conflict(api, cases = 330, seed = 39) {
@@ -473,14 +579,10 @@ export function conflict(api, cases = 330, seed = 39) {
       stats.byKind[pair.label] = (stats.byKind[pair.label] ?? 0) + 1
     })
   }
-  scenario('conflict', seed, cases, 'schema', () => {
-    const local = capture('CREATE TABLE t(k PRIMARY KEY,v)', 'INSERT INTO t VALUES(1,2)')
-    const remote = capture('CREATE TABLE T(k,v PRIMARY KEY)', 'INSERT INTO T VALUES(1,2)')
-    for (const fmt of ['t', 'p']) {
-      for (const policy of policies) {
-        assert.throws(() => api.merge(local[fmt], remote[fmt], policy, fmt === 'p'), /SchemaMismatch/)
-      }
-    }
+  stats.boundaries = []
+  conflictBoundaries((label, sample) => {
+    scenario('conflict', seed, cases, 'boundary/' + label, () => verifyBranches(api, sample))
+    stats.boundaries.push(label)
   })
   return stats
 }

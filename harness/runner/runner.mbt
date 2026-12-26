@@ -97,42 +97,53 @@ pub fn group(packets : BytesView, patch : Bool) -> Bytes {
 }
 
 ///|
+fn decision(item : @cs.Conflict) -> Json {
+  fn index(i : Int32?) -> Json {
+    match i {
+      Some(n) => Json::number(n.to_double())
+      None => Json::null()
+    }
+  }
+
+  {
+    "kind": Show::to_string(item.kind),
+    "local": [item.local_table_index, index(item.local_change_index)],
+    "remote": [item.remote_table_index, index(item.remote_change_index)],
+    "column": index(item.column_index),
+  }
+}
+
+///|
 fn merge_result(
   a : BytesView,
   b : BytesView,
   preference : String,
   patch : Bool,
 ) -> Bytes raise @cs.SessionError {
-  let policy : @cs.ConflictPolicy = match preference {
-    "PreferLocal" => PreferLocal
-    "PreferRemote" => PreferRemote
-    _ => AbortOnConflict
-  }
   let format = format_of(patch)
   let left = @cs.decode(a, format~)
   let right = @cs.decode(b, format~)
-  let result = @cs.merge_three_way(left, right, policy~)
-  let mut disjoint = 0
-  let mut identical = 0
-  let mut deletes = 0
-  for action in result.report.resolved {
-    match action.kind {
-      DisjointUpdateAutoMerged => disjoint += 1
-      IdenticalInsert => identical += 1
-      ConvergentDelete => deletes += 1
-      _ => ()
+  // Report-only queries also expose the decisions that block every policy.
+  let (report, bytes) = if preference == "Analyze" {
+    (@cs.analyze_conflicts(left, right), b"")
+  } else {
+    let policy : @cs.ConflictPolicy = match preference {
+      "PreferLocal" => PreferLocal
+      "PreferRemote" => PreferRemote
+      "AbortOnConflict" => AbortOnConflict
+      _ => abort("unknown harness policy")
     }
+    let result = @cs.merge_three_way(left, right, policy~)
+    (result.report, result.batch.encode())
   }
-  let counts : Json = {
-    "kinds": result.report.conflicts.map(c => Show::to_string(c.kind)),
-    "disjoint": disjoint,
-    "identical": identical,
-    "deletes": deletes,
+  let details : Json = {
+    "conflicts": report.conflicts.map(decision),
+    "resolved": report.resolved.map(decision),
   }
   let out = @buffer.Buffer()
   out.write_byte(0)
-  framed(out, @utf8.encode(counts.stringify()))
-  out.write_bytesview(result.batch.encode())
+  framed(out, @utf8.encode(details.stringify()))
+  out.write_bytesview(bytes)
   out.to_bytes()
 }
 

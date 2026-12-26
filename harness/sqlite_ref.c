@@ -9,6 +9,8 @@
 #endif
 
 static int read_packet(const char *path, int *budget, int *size, void **data) {
+  *data = NULL;
+  *size = 0;
   FILE *in = fopen(path, "rb");
   if (!in) return SQLITE_CANTOPEN;
   int rc = SQLITE_IOERR_READ;
@@ -27,11 +29,16 @@ static int read_packet(const char *path, int *budget, int *size, void **data) {
   if (fread(*data, 1, (size_t)n, in) != (size_t)n ||
       fgetc(in) != EOF || ferror(in))
     goto done;
-  *size = (int)n;
-  *budget -= *size;
   rc = SQLITE_OK;
 done:
   if (fclose(in) && rc == SQLITE_OK) rc = SQLITE_IOERR_CLOSE;
+  if (rc == SQLITE_OK) {
+    *size = (int)n;
+    *budget -= *size;
+  } else {
+    free(*data);
+    *data = NULL;
+  }
   return rc;
 }
 
