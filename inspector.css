@@ -1,0 +1,171 @@
+:root {
+  color-scheme: light;
+  --ink: #152e36;
+  --muted: #4b646c;
+  --accent: #05685d;
+  --border: #cad8da;
+  --rule: #dee7e8;
+  --control: #709194;
+  --fill: #f1f6f6;
+  --added: #075d43;
+  --removed: #a43235;
+  --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  font: 15px/1.5 system-ui, sans-serif;
+  color: var(--ink);
+  background: #f5f8f8;
+}
+* { box-sizing: border-box; min-width: 0 }
+[hidden] { display: none !important }
+body, h1, h2, h3, p, fieldset { margin: 0 }
+p, td, th, code, .feedback, .notice { overflow-wrap: anywhere }
+button, select, textarea { font: inherit; color: inherit; background: white }
+button, select {
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  padding: .48rem .75rem;
+  cursor: pointer;
+  font-weight: 550;
+  font-size: .92rem;
+}
+select { max-width: 100% }
+button:hover, select:hover { border-color: var(--accent); background: #ebf7f3 }
+button:active { background: #d2efe6 }
+:focus-visible { outline: 3px solid #1566bc; outline-offset: 3px }
+code, .mono { font-family: var(--mono) }
+.sr, .skip:not(:focus), #operation input {
+  position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+.skip:focus { display: block; padding: .75rem 1rem; color: var(--accent) }
+.wrap { width: min(94%, 1320px); margin-inline: auto }
+.line, .tools, h1, .privacy, .picker, #resolution { display: flex; align-items: center; gap: .65rem }
+.line { justify-content: space-between; flex-wrap: wrap }
+header { padding-block: 1.1rem; color: white; background: #113943 }
+h1 { font-size: 1.34rem; font-weight: 620; letter-spacing: -.02em }
+h1 svg { flex: none; color: #d3eee9 }
+.privacy { color: #c3f2e6; font-size: .92rem; font-weight: 550; gap: .35rem }
+.toolbar { margin-block: 1rem 1.35rem; border-bottom: 1px solid var(--border) }
+#operation { display: flex; align-self: stretch; padding: 0; border: none }
+#operation label {
+  color: var(--muted); font-weight: 600; cursor: pointer; padding: .9rem 1.15rem;
+  border-bottom: 3px solid transparent; margin-bottom: -1px;
+}
+#operation label:hover { background: #e7f0ef; color: var(--accent) }
+#operation label:has(:checked) { border-color: var(--accent); color: var(--accent) }
+#operation label:has(:focus-visible) { outline: 3px solid #1566bc; outline-offset: -3px }
+.picker, #resolution { font-size: .92rem; color: var(--muted); font-weight: 550 }
+.picker { margin-bottom: .7rem }
+.picker select, #resolution select { color: var(--ink) }
+.layout {
+  display: grid; grid-template-columns: minmax(300px, 31%) minmax(0, 1fr);
+  border: 1px solid var(--border); border-radius: 10px; background: white;
+}
+h2 { letter-spacing: -.02em; font-weight: 650; font-size: 1.23rem }
+.inputs { border-right: 1px solid var(--border); padding: 1.5rem }
+#hint, #status, details p { color: var(--muted); margin-top: .45rem; font-size: .95rem }
+.slot { margin-top: 1.25rem }
+.slot label { font-weight: 600 }
+.tools { gap: .3rem }
+.tools button { padding: .32rem .6rem; font-size: .88rem }
+.clear { border-color: transparent; color: var(--muted) }
+textarea {
+  width: 100%; height: 9.35rem; resize: vertical; overflow-wrap: anywhere;
+  display: block; margin: .5rem 0; padding: .8rem; border: 1px solid var(--control);
+  font: .92rem/1.65 var(--mono); border-radius: 6px; background: #f8fbfb;
+}
+.slot:only-child textarea { height: 16rem }
+textarea::placeholder { color: var(--muted) }
+.drag textarea { border: 2px dashed var(--accent); background: #e0f5ee }
+textarea[aria-invalid=true] { border-color: var(--removed) }
+.feedback, .meta { color: var(--muted); font-size: .89rem }
+.feedback { min-height: 1.45rem; font-variant-numeric: tabular-nums }
+.error, #status.error { color: var(--removed) }
+details { margin-top: 1.3rem; padding-top: .85rem; border-top: 1px solid var(--rule); font-size: .92rem }
+summary { cursor: pointer; color: var(--accent); font-weight: 550 }
+#result { padding: 1.5rem 1.75rem; min-height: 34rem }
+#status { font-variant-numeric: tabular-nums }
+h3 { font-size: 1rem; font-weight: 640; overflow-wrap: anywhere }
+.primary { background: var(--accent); color: white; border-color: var(--accent) }
+.primary:hover, .primary:active { background: #034d45 }
+.projection { padding: 1.1rem 1.2rem; background: #edf7f4; border-radius: 7px; margin-top: 1.2rem }
+.projection h3 { font-size: 1.07rem; font-variant-numeric: tabular-nums }
+.projection p { color: #245b54; font-size: .92rem }
+progress {
+  width: 100%; border: 0; height: .56rem; border-radius: 3px; overflow: hidden;
+  display: block; margin: .9rem 0 .55rem; accent-color: var(--accent); background: #b7dad1;
+}
+progress::-webkit-progress-bar { background: #b7dad1 }
+progress::-webkit-progress-value { background: var(--accent) }
+progress::-moz-progress-bar { background: var(--accent) }
+.notice, #setup { padding: .85rem 1rem; margin-top: 1rem; background: var(--fill); border-left: 3px solid var(--border) }
+.warning { background: #fff6df; color: #794200; border-color: #cf8728 }
+.group { margin-top: 1.6rem }
+.group h3 { font: 600 1rem/1.5 var(--mono); unicode-bidi: isolate }
+.scroll { overflow: auto; border: 1px solid var(--border); border-radius: 6px; margin-top: .7rem; max-height: 58vh }
+table { width: 100%; border-spacing: 0; text-align: left; font-size: .92rem }
+th, td {
+  min-width: 6rem; max-width: 20rem; padding: .7rem .85rem;
+  vertical-align: top; border-bottom: 1px solid var(--rule);
+}
+thead th {
+  position: sticky; top: 0; z-index: 1; color: var(--muted); background: var(--fill);
+  font-size: .87rem; font-weight: 600; white-space: nowrap;
+}
+tbody th { font-size: .84rem; font-weight: 600 }
+tbody tr:last-child > * { border-bottom: 0 }
+tbody tr:hover { background: #f6fafa }
+td { font-family: var(--mono) }
+.pk { margin-left: .35rem; font-size: .81rem; color: var(--accent) }
+.op { display: inline-block; font: 600 .84rem/1.6 var(--mono) }
+.INSERT, .added { color: var(--added) }
+.DELETE, .removed { color: var(--removed) }
+.UPDATE { color: #215c95 }
+.added, .removed { display: block; text-decoration: none }
+.value { unicode-bidi: isolate }
+.empty { color: var(--muted) }
+.legend { color: var(--muted); font-size: .87rem; margin-top: .9rem }
+.compare th:first-child { min-width: 9rem }
+.compare td { min-width: 8rem }
+.compare .meta { display: block; margin-top: .2rem; font: .85rem/1.45 system-ui, sans-serif }
+.compare .conflict { color: #804200; background: #fff6df }
+.compare .resolved { color: var(--added); background: #eef8f3 }
+.download { padding-top: 1.25rem; margin-top: 1.4rem; border-top: 1px solid var(--rule) }
+footer { color: var(--muted); font-size: .86rem; padding-block: 1rem 2rem }
+@media (max-width: 960px) {
+  .inputs, #result { padding: 1.2rem }
+  .toolbar { flex-flow: column nowrap; align-items: stretch; border: none; margin-top: .35rem }
+  #operation { border-bottom: 1px solid var(--border); width: 100% }
+  .picker { margin: .4rem 0 0; width: 100% }
+}
+@media (max-width: 760px) {
+  .layout { grid-template-columns: 1fr }
+  .inputs { border-right: 0; border-bottom: 1px solid var(--border) }
+  #sources:has(.slot + .slot) { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem }
+  textarea, .slot:only-child textarea { height: 7.9rem }
+  #result { min-height: auto }
+}
+@media (max-width: 600px) {
+  h1 { font-size: 1.1rem; gap: .4rem }
+  .privacy { font-size: .8rem }
+  .inputs, #result { padding: 1rem }
+  #sources:has(.slot + .slot) { display: block }
+  #operation { justify-content: space-between }
+  #operation label { padding: .8rem .18rem; font-size: clamp(.78rem, 3.6vw, .95rem) }
+  .picker select, #resolution select { flex: 1 }
+  #resolution { width: 100% }
+  .projection { padding: .9rem }
+  .projection .line { align-items: flex-start }
+  .slot, .group { margin-top: 1rem }
+  .tools button, button, select, summary { min-height: 44px }
+  textarea, select { font-size: 16px }
+  .slot textarea { margin-top: .3rem }
+  th, td { padding: .6rem }
+}
+@media (max-width: 395px) {
+  .privacy { display: none }
+  .picker, #resolution { align-items: stretch; flex-direction: column; gap: .35rem }
+  .picker select, #resolution select { width: 100% }
+}
+@media (forced-colors: active) {
+  #operation label:has(:checked) { border-color: Highlight }
+}
