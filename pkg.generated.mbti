@@ -12,7 +12,7 @@ pub fn decode(BytesView, format? : Format, mode? : DecodeMode, limits? : Limits)
 
 pub fn detect_format(BytesView) -> Format?
 
-pub fn merge_three_way(Batch, Batch, policy~ : ConflictPolicy, limits? : Limits) -> MergeResult raise SessionError
+pub fn merge_three_way(Batch, Batch, policy~ : ConflictPolicy, limits? : Limits, on_conflict? : (ConflictReport) -> Unit) -> MergeResult raise SessionError
 
 pub fn summarize(BytesView, format? : Format, mode? : DecodeMode, limits? : Limits) -> Summary raise SessionError
 

@@ -166,3 +166,134 @@ test "inversion keeps unrelated identities in place and reverses numeric replace
     Delete([Integer(1), Null, Integer(8)]),
   )
 }
+
+///|
+test "two patch replacements compare the original compact keys in physical column order" {
+  fn replace(old : Array[Cell], a : Cell, b : Cell) -> Batch {
+    Batch::new(Patchset, [
+      cg_table(
+        [cg_row(PatchDelete(old)), cg_row(Insert([a, Text(b"v"), b]))],
+        pk=b"\x02\x00\x01",
+      ),
+    ])
+  }
+  let old : Array[Cell] = [Integer(1), Integer(2)]
+  let x = Cell::real(1.0)
+  let y = Cell::real(2.0)
+  let a = replace(old, x, Integer(2))
+  let b = replace(old, Integer(1), y)
+  let expected = replace(old, x, y)
+  for (l, r) in [(a, b), (b, a)] {
+    let report = analyze_conflicts(l, r)
+    assert_eq(report.conflicts, [])
+    assert_eq(report.resolved.map(c => (c.kind, c.column_index)), [
+      (ConvergentUpdateColumn, Some(1)),
+    ])
+    for policy in [ConflictPolicy::AbortOnConflict, PreferLocal, PreferRemote] {
+      assert_eq(merge_three_way(l, r, policy~).batch, expected)
+    }
+  }
+  assert_eq(analyze_conflicts(a, a).resolved.map(c => c.column_index), [
+    Some(0),
+    Some(1),
+  ])
+  contradictory_key(a, replace([Integer(1), y], Integer(1), Integer(2)), 2)
+  let remove = branch_log(PatchDelete(old), format=Patchset, pk=b"\x02\x00\x01")
+  assert_eq(merge_three_way(remove, b, policy=PreferRemote).batch, b)
+  assert_eq(merge_three_way(b, remove, policy=PreferRemote).batch, remove)
+  let other = branch_log(
+    PatchDelete([Integer(1), y]),
+    format=Patchset,
+    pk=b"\x02\x00\x01",
+  )
+  contradictory_key(remove, other, 2)
+  contradictory_key(b, other, 2)
+}
+
+///|
+test "returning a moved composite key restores its physical replacement" {
+  let before = cg_row(Delete([Integer(1), Integer(2), Blob(b"keep")]))
+  let fresh = cg_row(Insert([Cell::real(1.0), Integer(2), Blob(b"keep")]))
+  fn packet(rows : Array[Change]) -> Batch {
+    Batch::new(Changeset, [cg_table(rows, pk=b"\x01\x02\x00")])
+  }
+  fn step(a : Int64, b : Int64) -> Batch {
+    packet([
+      cg_row(
+        Update(old=[Cell::real(1.0), Integer(a), Undefined], new=[
+          Undefined,
+          Integer(b),
+          Undefined,
+        ]),
+      ),
+    ])
+  }
+  let pair = packet([before, fresh])
+  let g = @sqlite_changeset.Changegroup::new()
+  g.add_batch(pair)
+  g.add_batch(step(2, 3))
+  assert_eq(g.stats().output_changes, 1)
+  let replay = @sqlite_changeset.Changegroup::new()
+  replay.add_bytes(g.encode())
+  assert_eq(replay.output(), g.output())
+  for group in [g, replay] {
+    group.add_batch(step(3, 2))
+    assert_eq(group.output(), pair)
+    assert_eq(group.stats().output_changes, 2)
+  }
+}
+
+///|
+test "a preference that retains the original key does not emit a spurious replacement" {
+  let before = cg_row(Delete([Integer(1), Null, Null]))
+  let replacement = cg_batch([
+    before,
+    cg_row(Insert([Cell::real(1.0), Null, Null])),
+  ])
+  let edit = branch_log(
+    Update(old=[Integer(1), Null, Undefined], new=[
+      Integer(1),
+      Integer(7),
+      Undefined,
+    ]),
+  )
+  let expected = branch_log(
+    Update(old=[Integer(1), Null, Undefined], new=[
+      Undefined,
+      Integer(7),
+      Undefined,
+    ]),
+  )
+  assert_eq(
+    merge_three_way(replacement, edit, policy=PreferRemote).batch,
+    expected,
+  )
+  assert_eq(
+    merge_three_way(edit, replacement, policy=PreferLocal).batch,
+    expected,
+  )
+  let no_change = branch_log(
+    Update(old=[Integer(1), Undefined, Undefined], new=[
+      Integer(1),
+      Undefined,
+      Undefined,
+    ]),
+  )
+  assert_eq(
+    merge_three_way(replacement, no_change, policy=PreferRemote).batch.tables,
+    [],
+  )
+  let g = @sqlite_changeset.Changegroup::new()
+  g.add_batch(replacement)
+  g.add_batch(
+    branch_log(
+      Update(old=[Cell::real(1.0), Null, Undefined], new=[
+        Integer(1),
+        Integer(7),
+        Undefined,
+      ]),
+    ),
+  )
+  assert_eq(g.output(), expected)
+  assert_eq(g.stats().output_changes, 1)
+}

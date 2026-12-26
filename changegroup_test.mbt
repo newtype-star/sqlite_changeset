@@ -257,6 +257,8 @@ test "ASCII folding retains first header and catches width and ordinal changes" 
     assert_eq(e.column_index(), Some(column))
   }
   assert_eq(cg_reject(group, Batch::new(Patchset, [])).code(), FormatMismatch)
+  let mixed = cg_reject(group, cg_batch([a], format=Patchset))
+  assert_eq((mixed.code(), mixed.table_index()), (FormatMismatch, Some(0)))
   assert_eq(
     cg_reject(group, cg_batch([cg_row(Insert([Null, Null, Null]))])).code(),
     InvalidKey,

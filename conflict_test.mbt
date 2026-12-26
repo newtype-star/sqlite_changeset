@@ -565,3 +565,242 @@ test "diagnostics expose decisions and locations without logging row values" {
     assert_false(text.contains("666663"))
   }
 }
+
+///|
+fn contradictory_key(lhs : Batch, rhs : Batch, column : Int32) -> Unit raise {
+  for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+    let report = analyze_conflicts(a, b)
+    assert_eq(report.resolved, [])
+    assert_eq(report.conflicts.map(c => (c.kind, c.column_index)), [
+      (BaselineMismatch, Some(column)),
+    ])
+    for policy in [ConflictPolicy::AbortOnConflict, PreferLocal, PreferRemote] {
+      assert_eq(expect_merge_failure(a, b, policy).column_index(), Some(column))
+    }
+  }
+}
+
+///|
+test "numeric locators never excuse contradictory old storage or a causal update" {
+  fn deletion(key : Cell) -> Change {
+    cg_row(Delete([key, Null, Null]))
+  }
+  fn replace(a : Cell, b : Cell) -> Batch {
+    cg_batch([deletion(a), cg_row(Insert([b, Null, Null]))])
+  }
+  for
+    (a, b) in [
+      (Cell::Integer(1), Cell::real(1.0)),
+      (Cell::real(-0.0), Cell::real(0.0)),
+    ] {
+    let lhs = branch_log(
+      Update(old=[a, Null, Undefined], new=[Undefined, Integer(3), Undefined]),
+    )
+    let rhs = branch_log(
+      Update(old=[b, Undefined, Null], new=[Undefined, Undefined, Integer(4)]),
+    )
+    contradictory_key(lhs, rhs, 0)
+    contradictory_key(cg_batch([deletion(a)]), cg_batch([deletion(b)]), 0)
+    contradictory_key(replace(a, b), replace(b, a), 0)
+    contradictory_key(replace(a, b), rhs, 0)
+    contradictory_key(
+      replace(a, b).to_patchset(),
+      replace(b, a).to_patchset(),
+      0,
+    )
+  }
+}
+
+///|
+test "no secondary target error after the same row failed its baseline" {
+  let lhs = branch_log(
+    Update(old=[Integer(1), Null, Undefined], new=[
+      Integer(2),
+      Integer(3),
+      Undefined,
+    ]),
+  )
+  let rhs = cg_batch([
+    cg_row(Delete([Integer(1), Integer(9), Null])),
+    cg_row(Insert([Integer(2), Null, Null])),
+  ])
+  contradictory_key(lhs, rhs, 1)
+}
+
+///|
+test "an unresolved move does not claim the preferred key until that policy is chosen" {
+  fn rename(target : Int64) -> Change {
+    cg_row(
+      Update(old=[Integer(1), Undefined, Undefined], new=[
+        Integer(target),
+        Undefined,
+        Undefined,
+      ]),
+    )
+  }
+  let del = cg_row(Delete([Integer(1), Null, Null]))
+  let two = cg_row(Insert([Integer(2), Null, Null]))
+  let three = cg_row(Insert([Integer(3), Null, Null]))
+  let clash = cg_batch([rename(2)])
+  let stay = cg_batch([rename(1)])
+  for (a, b) in [(clash, stay), (stay, clash)] {
+    assert_eq(analyze_conflicts(a, b).conflicts.map(c => c.kind), [
+      UpdateUpdateColumn,
+    ])
+  }
+  for
+    (safe, kind, reverse) in [
+      (
+        cg_batch([del, two]),
+        ConflictKind::UpdateDelete,
+        ConflictKind::DeleteUpdate,
+      ),
+      (cg_batch([rename(3), two]), UpdateUpdateColumn, UpdateUpdateColumn),
+    ] {
+    for
+      (a, b, expected, good, bad) in [
+        (
+          clash,
+          safe,
+          kind,
+          ConflictPolicy::PreferRemote,
+          ConflictPolicy::PreferLocal,
+        ),
+        (safe, clash, reverse, PreferLocal, PreferRemote),
+      ] {
+      let neutral = analyze_conflicts(a, b)
+      assert_eq(neutral.conflicts.map(c => c.kind), [expected])
+      assert_eq(merge_three_way(a, b, policy=good).batch, safe)
+      for policy in [ConflictPolicy::AbortOnConflict, bad] {
+        let reports = []
+        let failed = Ok(
+          merge_three_way(a, b, policy~, on_conflict=r => reports.push(r)),
+        ) catch {
+          e => Err(e)
+        }
+        guard failed is Err(e) else {
+          fail("accepted a disputed or blocked move")
+        }
+        assert_eq(e.code(), MergeConflict)
+        assert_eq(reports.length(), 1)
+        if policy == AbortOnConflict {
+          assert_eq(reports[0], neutral)
+        } else {
+          assert_eq(reports[0].conflicts.map(c => c.kind), [
+            expected,
+            BaselineMismatch,
+          ])
+          let hit = reports[0].conflicts[1]
+          assert_eq(
+            (hit.local_change_index, hit.remote_change_index),
+            if bad == PreferLocal {
+              (Some(0), Some(1))
+            } else {
+              (Some(1), Some(0))
+            },
+          )
+          assert_eq(
+            (e.change_index(), e.column_index()),
+            (hit.local_change_index, Some(0)),
+          )
+        }
+      }
+    }
+  }
+  let first = cg_batch([rename(2), three])
+  let second = cg_batch([rename(3), two])
+  for (a, b) in [(first, second), (second, first)] {
+    assert_eq(analyze_conflicts(a, b).conflicts.map(c => c.kind), [
+      UpdateUpdateColumn,
+      BaselineMismatch,
+    ])
+    ignore(expect_merge_failure(a, b, PreferRemote))
+    ignore(expect_merge_failure(a, b, PreferLocal))
+  }
+}
+
+///|
+test "collision columns use the first logical move even with a repeated composite key" {
+  let pk = b"\x02\x00\x01"
+  let lhs = branch_log(
+    Update(old=[Integer(1), Undefined, Integer(2)], new=[
+      Cell::real(1.0),
+      Undefined,
+      Integer(3),
+    ]),
+    pk~,
+  )
+  let rhs = branch_log(Insert([Integer(1), Null, Integer(3)]), pk~)
+  contradictory_key(lhs, rhs, 2)
+  let other = branch_log(
+    Update(old=[Integer(4), Undefined, Integer(3)], new=[
+      Integer(1),
+      Undefined,
+      Undefined,
+    ]),
+    pk~,
+  )
+  let a = analyze_conflicts(lhs, other).conflicts
+  let b = analyze_conflicts(other, lhs).conflicts
+  assert_eq(a, b)
+  assert_eq(a.map(c => c.kind), [BaselineMismatch])
+}
+
+///|
+test "both policies can assemble destinations already claimed by another disputed move" {
+  fn branch(values : Array[Cell]) -> Batch {
+    let rows = [
+      cg_row(Update(old=[Integer(1), Integer(10), Integer(20)], new=values)),
+      cg_row(Update(old=[Integer(2), Integer(11), Integer(21)], new=values)),
+    ]
+    Batch::new(Changeset, [cg_table(rows, pk=b"\x01\x02\x03")])
+  }
+  let a = branch([Integer(3), Integer(12), Undefined])
+  let b = branch([Integer(4), Undefined, Integer(22)])
+  for (lhs, rhs) in [(a, b), (b, a)] {
+    let report = analyze_conflicts(lhs, rhs)
+    assert_eq(report.conflicts.map(c => c.kind), [
+      UpdateUpdateColumn,
+      UpdateUpdateColumn,
+      BaselineMismatch,
+    ])
+    ignore(expect_merge_failure(lhs, rhs, PreferRemote))
+    ignore(expect_merge_failure(lhs, rhs, PreferLocal))
+  }
+}
+
+///|
+test "a disputed move can collide with different rows under the two preferences" {
+  fn branch(keys : Array[Int64], left : Bool) -> Batch {
+    let rows = keys.mapi((i, k) => {
+      let n = i.to_int64()
+      let after : Array[Cell] = if left {
+        [Integer(k), Integer(13), Undefined]
+      } else {
+        [Integer(k), Undefined, Integer(23)]
+      }
+      cg_row(
+        Update(
+          old=[Integer(n + 1), Integer(n + 10), Integer(n + 20)],
+          new=after,
+        ),
+      )
+    })
+    Batch::new(Changeset, [cg_table(rows, pk=b"\x01\x02\x03")])
+  }
+  let a = branch([4, 4, 5], true)
+  let b = branch([6, 7, 6], false)
+  for (l, r) in [(a, b), (b, a)] {
+    let collisions = analyze_conflicts(l, r).conflicts.filter(c => {
+      c.kind == BaselineMismatch
+    })
+    assert_eq(
+      collisions.map(c => {
+        (c.local_change_index, c.remote_change_index, c.column_index)
+      }),
+      [(Some(0), Some(0), Some(0))],
+    )
+    ignore(expect_merge_failure(l, r, PreferLocal))
+    ignore(expect_merge_failure(l, r, PreferRemote))
+  }
+}

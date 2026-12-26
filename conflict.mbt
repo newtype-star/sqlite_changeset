@@ -116,32 +116,36 @@ fn ConflictReport::note(
 }
 
 ///|
-/// A missing old image is never evidence of an incompatible baseline.
-/// In particular, P only supplies the identity and the writes.
-fn branch_old_image(op : Op) -> Array[Cell]? {
-  match op {
-    Update(old~, ..) | Delete(old) => Some(old)
-    _ => None
-  }
-}
-
-///|
-/// The original primary key already matched by numeric/BINARY identity.
-/// Compare the remaining original values by exact storage class and bits.
+/// Numeric key identity only locates a row. Supplied old values must
+/// match by storage class and bits, including each component of the key.
+/// Patch deletes, including the first half of a replacement, carry old keys.
 fn ConflictReport::check_baseline(
   self : ConflictReport,
   tables : (Int32, Int32),
   rows : (Int32, Int32),
-  pk : Bytes,
-  lhs : Op,
-  rhs : Op,
+  columns : Array[Int32],
+  left : GroupRow,
+  right : GroupRow,
 ) -> Bool {
-  guard branch_old_image(lhs) is Some(a) else { return true }
-  guard branch_old_image(rhs) is Some(b) else { return true }
+  let (a, b, compact) = match
+    (
+      left.replacement.unwrap_or(left.change.op),
+      right.replacement.unwrap_or(right.change.op),
+    ) {
+    (Update(old=a, ..) | Delete(a), Update(old=b, ..) | Delete(b)) =>
+      (a, b, false)
+    (PatchDelete(a), PatchDelete(b)) => (a, b, true)
+    _ => return true
+  }
   let mut compatible = true
-  for i, flag in pk {
-    if flag == 0 && a[i] != Undefined && b[i] != Undefined && a[i] != b[i] {
-      self.note(BaselineMismatch, tables, rows~, column=i)
+  for i, cell in a {
+    if cell != Undefined && b[i] != Undefined && cell != b[i] {
+      self.note(
+        BaselineMismatch,
+        tables,
+        rows~,
+        column=if compact { columns[i] } else { i },
+      )
       compatible = false
     }
   }
@@ -149,8 +153,9 @@ fn ConflictReport::check_baseline(
 }
 
 ///|
-/// Overlay the write masks. In P the key identifies the row. In T an
-/// explicitly provided new key is a write, including NOCASE spelling edits.
+/// The normalized rows are private copies. Reuse the local write array.
+/// Ordinary patch keys only locate the row. For two replacements the
+/// compact old keys tell us which components each side actually wrote.
 fn ConflictReport::merge_writes(
   self : ConflictReport,
   tables : (Int32, Int32),
@@ -158,31 +163,37 @@ fn ConflictReport::merge_writes(
   pk : Bytes,
   lhs : Array[Cell],
   rhs : Array[Cell],
-  patch~ : Bool,
-  left_replaced~ : Bool = false,
-  right_replaced~ : Bool = false,
+  patch? : (Op?, Op?),
   policy~ : ConflictPolicy,
-) -> Array[Cell] {
-  let values = lhs.copy()
+) -> Unit {
   let mut left = false
   let mut right = false
   let mut overlap = false
+  let mut k = 0
   for i, flag in pk {
-    if patch && flag != 0 && !(left_replaced && right_replaced) {
-      if right_replaced {
-        values[i] = rhs[i]
+    let mut missing = Cell::Undefined
+    if flag != 0 && patch is Some(pair) {
+      match pair {
+        (Some(PatchDelete(keys)), Some(_)) => {
+          missing = keys[k]
+          k += 1
+        }
+        (_, Some(_)) => {
+          lhs[i] = rhs[i]
+          continue
+        }
+        _ => continue
       }
-      continue
     }
-    if lhs[i] != Undefined {
+    if lhs[i] != missing {
       left = true
     }
-    if rhs[i] == Undefined {
+    if rhs[i] == missing {
       continue
     }
     right = true
-    if lhs[i] == Undefined {
-      values[i] = rhs[i]
+    if lhs[i] == missing {
+      lhs[i] = rhs[i]
       continue
     }
     overlap = true
@@ -191,73 +202,81 @@ fn ConflictReport::merge_writes(
     } else {
       self.note(UpdateUpdateColumn, tables, rows~, column=i)
       if policy == PreferRemote {
-        values[i] = rhs[i]
+        lhs[i] = rhs[i]
       }
     }
   }
   if left && right && !overlap {
     self.note(DisjointUpdateAutoMerged, tables, rows~)
   }
-  values
 }
 
 ///|
+/// A rejected row has no target to reserve. A preference can choose a
+/// whole row only for competing inserts or an update versus a delete.
 fn ConflictReport::merge_row(
   self : ConflictReport,
   tables : (Int32, Int32),
   rows : (Int32, Int32),
-  pk : Bytes,
+  table : GroupTable,
   left : GroupRow,
   right : GroupRow,
   policy~ : ConflictPolicy,
-) -> Change {
+) -> (Change, Op?)? {
+  if !self.check_baseline(tables, rows, table.columns, left, right) {
+    return None
+  }
   let lhs = left.change
   let rhs = right.change
-  if !self.check_baseline(
-      tables,
-      rows,
-      pk,
-      left.replacement.unwrap_or(lhs.op),
-      right.replacement.unwrap_or(rhs.op),
-    ) {
-    return lhs
-  }
   let indirect = lhs.indirect && rhs.indirect
+  let winner = if policy == PreferRemote { right } else { left }
+  let deletion = match (left.replacement, right.replacement) {
+    (None, r) => r
+    (l, None) => l
+    _ => winner.replacement
+  }
   let conflict = match (lhs.op, rhs.op) {
     (Insert(a), Insert(b)) =>
       if a == b {
         self.note(IdenticalInsert, tables, rows~)
-        return { ..lhs, indirect, }
+        return Some(({ ..lhs, indirect, }, None))
       } else {
         ConflictKind::InsertInsert
       }
     (Delete(_), Delete(_)) | (PatchDelete(_), PatchDelete(_)) => {
       self.note(ConvergentDelete, tables, rows~)
-      return { ..lhs, indirect, }
+      return Some(({ ..lhs, indirect, }, None))
     }
     (Update(old=a, new=x), Update(old=b, new=y)) => {
-      let old = a.copy()
-      for i, cell in old {
-        if cell == Undefined {
-          old[i] = b[i]
+      fill_undefined(a, b)
+      self.merge_writes(tables, rows, table.pk, x, y, policy~)
+      // A competing explicit key may have won back the original spelling.
+      if deletion is Some(Delete(before)) {
+        for col in table.columns {
+          if x[col] == before[col] {
+            x[col] = Undefined
+          }
+        }
+        if !table.columns.any(i => x[i] != Undefined) {
+          if !x.any(cell => cell != Undefined) {
+            return None
+          }
+          return Some(({ ..lhs, indirect, }, None))
         }
       }
-      let new = self.merge_writes(tables, rows, pk, x, y, patch=false, policy~)
-      return { indirect, op: Update(old~, new~), }
+      return Some(({ ..lhs, indirect, }, deletion))
     }
     (PatchUpdate(x), PatchUpdate(y)) => {
-      let new = self.merge_writes(
+      self.merge_writes(
         tables,
         rows,
-        pk,
+        table.pk,
         x,
         y,
-        patch=true,
-        left_replaced=left.replacement is Some(_),
-        right_replaced=right.replacement is Some(_),
+        patch=(left.replacement, right.replacement),
         policy~,
       )
-      return { indirect, op: PatchUpdate(new), }
+      return Some(({ ..lhs, indirect, }, deletion))
     }
     (Insert(_), Update(..)) | (Insert(_), PatchUpdate(_)) => InsertUpdate
     (Update(..), Insert(_)) | (PatchUpdate(_), Insert(_)) => UpdateInsert
@@ -269,10 +288,13 @@ fn ConflictReport::merge_row(
     _ => BaselineMismatch
   }
   self.note(conflict, tables, rows~)
-  if policy == PreferRemote {
-    rhs
-  } else {
-    lhs
+  if policy == AbortOnConflict {
+    return None
+  }
+  match conflict {
+    InsertInsert | UpdateDelete | DeleteUpdate =>
+      Some((winner.change, winner.replacement))
+    _ => None
   }
 }
 
@@ -290,40 +312,78 @@ priv enum BranchRows {
 }
 
 ///|
-/// A composite key assembled from non-overlapping writes can be new to
-/// both branches. Check the final spelling against every original identity
-/// and all previously computed targets before returning a candidate.
+/// Each move reserves a new logical key. For an unresolved key write,
+/// reserve neither preference's destination. Only two blocked choices
+/// prove an unavoidable collision in the policy-independent report.
+priv struct KeyMove {
+  source : Bytes
+  target : Bytes
+  column : Int32
+  alternative : Bytes?
+}
+
+///|
+fn key_move(
+  source : Bytes,
+  change : Change,
+  entries : BranchRows,
+  table : Table,
+  columns : Array[Int32],
+  policy : ConflictPolicy,
+) -> KeyMove? {
+  guard key_change_column(change.op, columns) is Some(column) else {
+    return None
+  }
+  let target = next_key(table, change, columns~)
+  if target == source {
+    return None
+  }
+  if policy == AbortOnConflict &&
+    entries is BothBranches(_, b) &&
+    change.op is Update(new~, ..) &&
+    b.row.change.op is Update(new=remote, ..) &&
+    columns.any(i => {
+      remote[i] != Undefined && new[i].compare_storage(remote[i]) != 0
+    }) {
+    // Complete the other private mask with independent local writes.
+    fill_undefined(remote, new)
+    let alt = next_key(table, b.row.change, columns~)
+    if alt == source {
+      return None
+    }
+    let other_col = key_change_column(b.row.change.op, columns).unwrap_or(
+      column,
+    )
+    return Some({
+      source,
+      target,
+      column: column.min(other_col),
+      alternative: Some(alt),
+    })
+  }
+  Some({ source, target, column, alternative: None, })
+}
+
+///|
 fn ConflictReport::check_target(
   self : ConflictReport,
   tables : (Int32, Int32),
   owners : Map[Bytes, BranchRows],
-  original : Bytes,
-  table : Table,
-  change : Change,
-  columns~ : Array[Int32],
+  claim : KeyMove,
 ) -> Unit {
-  guard change.op is Update(new~, ..) else { return }
-  for col in columns {
-    if new[col] == Undefined {
-      continue
+  let source = owners.at(claim.source)
+  if owners.get(claim.target) is Some(other) {
+    let rows = match (source, other) {
+      (BothBranches(l, r), BothBranches(_, _)) => (l.position, r.position)
+      (LocalOnly(l) | BothBranches(l, _), RemoteOnly(r) | BothBranches(_, r))
+      | (RemoteOnly(r), LocalOnly(l) | BothBranches(l, _))
+      | (BothBranches(_, r), LocalOnly(l)) => (l.position, r.position)
+      // A single normalized branch cannot collide with itself.
+      _ => return
     }
-    let target = next_key(table, change, columns~)
-    if target != original {
-      let source = owners.at(original)
-      if owners.get(target) is Some(other) {
-        let rows = match (source, other) {
-          (LocalOnly(l) | BothBranches(l, _), RemoteOnly(r) | BothBranches(_, r)
-          )
-          | (RemoteOnly(r), LocalOnly(l) | BothBranches(l, _))
-          | (BothBranches(_, r), LocalOnly(l)) => Some((l.position, r.position))
-          _ => None
-        }
-        self.note(BaselineMismatch, tables, rows?, column=col)
-      } else {
-        owners[target] = source
-      }
-    }
-    break
+    self.note(BaselineMismatch, tables, rows~, column=claim.column)
+  } else {
+    owners[claim.target] = source
   }
 }
 
@@ -336,53 +396,95 @@ fn ConflictReport::merge_table(
   lhs : GroupTable,
   rhs : GroupTable,
   policy~ : ConflictPolicy,
+  materialize~ : Bool,
 ) -> Table {
+  let table : Table = { raw_name: lhs.raw_name, pk: lhs.pk, changes: [], }
   if first_pk_mismatch(lhs.pk, rhs.pk) is Some(col) {
     self.note(SchemaMismatch, tables, column=col)
-    return lhs.materialize(copy_rows=false)
+    return table
   }
-  let table : Table = { raw_name: lhs.raw_name, pk: lhs.pk, changes: [], }
   let owners : Map[Bytes, BranchRows] = Map([])
-  let order = []
   let mut position = 0
   for _, row in lhs.rows {
     owners[row.original] = LocalOnly({ position, row, })
-    order.push(row.original)
     position += if row.replacement is Some(_) { 2 } else { 1 }
   }
   position = 0
   for _, row in rhs.rows {
     let entry = { position, row, }
-    if owners.get(row.original) is Some(LocalOnly(first)) {
-      owners[row.original] = BothBranches(first, entry)
-    } else {
-      owners[row.original] = RemoteOnly(entry)
-      order.push(row.original)
+    owners[row.original] = match owners.get(row.original) {
+      Some(LocalOnly(first)) => BothBranches(first, entry)
+      _ => RemoteOnly(entry)
     }
     position += if row.replacement is Some(_) { 2 } else { 1 }
   }
-  for key in order {
-    let (change, original) = match owners.at(key) {
+  let moves = []
+  for key, entries in owners {
+    let (change, deletion) = match entries {
       BothBranches(a, b) => {
-        let result = self.merge_row(
-          tables,
-          (a.position, b.position),
-          lhs.pk,
-          a.row,
-          b.row,
-          policy~,
-        )
-        let deletion = match a.row.replacement {
-          Some(_) as old => old
-          None => b.row.replacement
+        guard self.merge_row(
+            tables,
+            (a.position, b.position),
+            lhs,
+            a.row,
+            b.row,
+            policy~,
+          )
+          is Some(result) else {
+          continue
         }
-        (result, deletion)
+        result
       }
       LocalOnly(entry) | RemoteOnly(entry) =>
         (entry.row.change, entry.row.replacement)
     }
-    self.check_target(tables, owners, key, table, change, columns=lhs.columns)
-    append_change(table.changes, change, original, copy_rows=false)
+    let claim = key_move(key, change, entries, table, lhs.columns, policy)
+    if claim is Some(item) {
+      moves.push(item)
+    }
+    if materialize {
+      append_change(
+        table.changes,
+        change,
+        if claim is Some(_) {
+          None
+        } else {
+          deletion
+        },
+        copy_rows=false,
+      )
+    }
+  }
+  if moves.is_empty() {
+    return table
+  }
+  // Stable ownership for simultaneous moves, independent of branch order.
+  // A choice is blocked only if both candidate keys are already reserved
+  // or shared by another move under the corresponding preference.
+  moves.sort_by((a, b) => a.source.lexical_compare(b.source))
+  let choices : Map[(Bytes, Bytes), KeyMove] = Map([])
+  let local_shared : Map[Bytes, Bool] = Map([])
+  let remote_shared : Map[Bytes, Bool] = Map([])
+  for claim in moves {
+    if claim.alternative is Some(alt) {
+      local_shared[claim.target] = local_shared.contains(claim.target)
+      remote_shared[alt] = remote_shared.contains(alt)
+      choices[(claim.target, alt)] = claim
+    } else {
+      self.check_target(tables, owners, claim)
+    }
+  }
+  for (first, second), claim in choices {
+    if (owners.contains(first) || local_shared.at(first)) &&
+      (owners.contains(second) || remote_shared.at(second)) &&
+      owners.at(claim.source) is BothBranches(a, b) {
+      self.note(
+        BaselineMismatch,
+        tables,
+        rows=(a.position, b.position),
+        column=claim.column,
+      )
+    }
   }
   table
 }
@@ -395,7 +497,8 @@ fn compare_branches(
   rhs : Batch,
   policy~ : ConflictPolicy,
   limits~ : Limits,
-) -> MergeResult raise SessionError {
+  materialize~ : Bool,
+) -> (ConflictReport, Array[Table]) raise SessionError {
   if lhs.format != rhs.format {
     raise session_error(FormatMismatch)
   }
@@ -415,17 +518,26 @@ fn compare_branches(
   let tables = []
   for i, table in left {
     if unseen.remove_and_get(fold_name(table.raw_name)) is Some(j) {
-      tables.push(report.merge_table((i, j), table, right[j], policy~))
-    } else {
+      let merged = report.merge_table(
+        (i, j),
+        table,
+        right[j],
+        policy~,
+        materialize~,
+      )
+      if materialize && !merged.changes.is_empty() {
+        tables.push(merged)
+      }
+    } else if materialize {
       tables.push(table.materialize(copy_rows=false))
     }
   }
-  for table in right {
-    if unseen.contains(fold_name(table.raw_name)) {
-      tables.push(table.materialize(copy_rows=false))
+  if materialize {
+    for _, j in unseen {
+      tables.push(right[j].materialize(copy_rows=false))
     }
   }
-  { batch: Batch::new(lhs.format, tables), report, }
+  (report, tables)
 }
 
 ///|
@@ -438,7 +550,7 @@ pub fn analyze_conflicts(
   rhs : Batch,
   limits~ : Limits = Limits::default(),
 ) -> ConflictReport raise SessionError {
-  compare_branches(lhs, rhs, policy=AbortOnConflict, limits~).report
+  compare_branches(lhs, rhs, policy=AbortOnConflict, limits~, materialize=false).0
 }
 
 ///|
@@ -446,21 +558,33 @@ pub fn analyze_conflicts(
 /// can pick one insert, resolve update versus delete, or select disputed
 /// columns of two updates. All independent writes survive. A schema or
 /// baseline contradiction fails the whole operation under every policy.
+/// On an unresolved conflict, on_conflict receives the complete report for
+/// this policy before the error is raised. Validation errors have no report.
 /// Error locations refer to the normalized local side of a conflict.
 pub fn merge_three_way(
   lhs : Batch,
   rhs : Batch,
   policy~ : ConflictPolicy,
   limits~ : Limits = Limits::default(),
+  on_conflict? : (ConflictReport) -> Unit,
 ) -> MergeResult raise SessionError {
-  let result = compare_branches(lhs, rhs, policy~, limits~)
-  for event in result.report.conflicts {
+  let (report, tables) = compare_branches(
+    lhs,
+    rhs,
+    policy~,
+    limits~,
+    materialize=true,
+  )
+  for event in report.conflicts {
     match event.kind {
       InsertInsert | UpdateDelete | DeleteUpdate | UpdateUpdateColumn =>
         if policy != AbortOnConflict {
           continue
         }
       _ => ()
+    }
+    if on_conflict is Some(notify) {
+      notify(report)
     }
     raise session_error(
       if event.kind == SchemaMismatch {
@@ -473,5 +597,5 @@ pub fn merge_three_way(
       column_index?=event.column_index,
     )
   }
-  result
+  { batch: Batch::new(lhs.format, tables), report, }
 }
