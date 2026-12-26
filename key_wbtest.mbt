@@ -51,7 +51,7 @@ test "storage order and canonical keys agree at binary64 rounding boundaries" {
 
 ///|
 test "key helpers accept both cached and uncached physical column positions" {
-  let header = Table::new("t", column_count=3, pk_columns=[2, 1])
+  let header = Table::new("t", column_count=3, pk_order=[2, 1])
   let columns = header.pk_columns()
   let insert : Change = {
     indirect: false,

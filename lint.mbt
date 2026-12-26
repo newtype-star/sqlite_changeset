@@ -35,7 +35,7 @@ pub impl Show for LintCode with fn output(self, logger) {
 /// Only source-specific findings (e.g. overlong length prefixes) have a
 /// byte offset. All other diagnostics describe the current model.
 #derive(Eq, @debug.Debug)
-pub(all) struct LintWarning {
+pub struct LintWarning {
   code : LintCode
   offset : Int32?
   table_index : Int32
@@ -78,7 +78,13 @@ fn dense_keys(pk : Bytes, keys : Array[Int32]) -> Bool {
 /// Report all audit findings for a compatible packet. Identical table names
 /// are a rollback risk even when otherwise valid under Strict.
 pub fn Batch::lint(self : Batch) -> Array[LintWarning] {
-  let notes = self.length_notes.copy()
+  // Source offsets cannot follow arbitrary edits. Ignore coordinates that
+  // no longer exist and use Batch::new after reordering or replacing rows.
+  let notes = self.length_notes.filter(note => {
+    guard self.tables.get(note.table_index) is Some(table) else { return false }
+    !(note.change_index is Some(i) && i >= table.changes.length()) &&
+    !(note.column_index is Some(j) && j >= table.column_count())
+  })
   ignore(validate_batch(self, Limits::unlimited())) catch {
     e => {
       notes.push({

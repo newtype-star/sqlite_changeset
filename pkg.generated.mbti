@@ -87,7 +87,6 @@ pub(all) struct Change {
   indirect : Bool
   op : Op
 }
-pub fn Change::copy(Self) -> Self
 pub fn Change::detach(Self) -> Self
 pub impl Show for Change
 
@@ -230,7 +229,7 @@ pub(all) enum LintCode {
 pub impl Show for LintCode
 
 #derive(Eq, @debug.Debug)
-pub(all) struct LintWarning {
+pub struct LintWarning {
   code : LintCode
   offset : Int32?
   table_index : Int32
@@ -301,7 +300,7 @@ pub fn Table::from_raw(Bytes, pk~ : Bytes, changes? : Array[Change]) -> Self rai
 pub fn Table::is_pk(Self, Int32) -> Bool
 pub fn Table::name_lossy(Self) -> String
 pub fn Table::name_utf8(Self) -> String?
-pub fn Table::new(String, column_count~ : Int32, pk_columns~ : Array[Int32], changes? : Array[Change]) -> Self raise SessionError
+pub fn Table::new(String, column_count~ : Int32, pk_order~ : Array[Int32], changes? : Array[Change]) -> Self raise SessionError
 pub fn Table::pk_columns(Self) -> Array[Int32]
 pub fn Table::pk_order(Self) -> Array[Int32]
 pub impl Show for Table
@@ -322,6 +321,10 @@ pub struct TableSummary {
   patch_bytes : Int32
   dropped_old_values : Int32
 }
+pub fn TableSummary::is_pk(Self, Int32) -> Bool
+pub fn TableSummary::name_lossy(Self) -> String
+pub fn TableSummary::name_utf8(Self) -> String?
+pub fn TableSummary::pk_order(Self) -> Array[Int32]
 pub impl Show for TableSummary
 
 // Type aliases

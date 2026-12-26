@@ -44,7 +44,7 @@ test "markers, limits and typed errors" {
 
 ///|
 test "PK declaration order differs from compact wire order" {
-  let t = Table::new("库存", column_count=4, pk_columns=[2, 0])
+  let t = Table::new("库存", column_count=4, pk_order=[2, 0])
   assert_eq(t.name_utf8(), Some("库存"))
   assert_eq(t.name_lossy(), "库存")
   assert_eq(t.pk, b"\x02\x00\x01\x00")
@@ -60,7 +60,7 @@ test "PK declaration order differs from compact wire order" {
   assert_eq(raw.pk_order(), [0, 1])
   assert_eq(Table::from_raw(b"", pk=b"\x01").name_utf8(), Some(""))
   for keys in [[], [1, 1], [2], [-1], Array::make(256, 0)] {
-    let result = Ok(Table::new("t", column_count=2, pk_columns=keys)) catch {
+    let result = Ok(Table::new("t", column_count=2, pk_order=keys)) catch {
       e => Err(e)
     }
     guard result is Err(e) else { fail("invalid keys accepted") }
@@ -108,7 +108,7 @@ test "text conversion preserves NUL, BOM and code point boundaries" {
     let text = Ok(Cell::text(invalid)) catch { e => Err(e) }
     guard text is Err(e) else { fail("accepted lone surrogate") }
     assert_eq(e.code(), InvalidText)
-    let table = Ok(Table::new(invalid, column_count=1, pk_columns=[0])) catch {
+    let table = Ok(Table::new(invalid, column_count=1, pk_order=[0])) catch {
       e => Err(e)
     }
     guard table is Err(name_error) else { fail("accepted invalid name") }
@@ -133,11 +133,11 @@ test "bits, absent values and recursive detachment" {
     { indirect: false, op: PatchDelete([row[0]]), },
     { indirect: false, op: PatchUpdate(row), },
   ]
-  let t = Table::new("t", column_count=3, pk_columns=[0], changes~)
+  let t = Table::new("t", column_count=3, pk_order=[0], changes~)
   let batch = Batch::new(Changeset, [t])
   let independent = batch.detach()
   assert_eq(batch, independent)
-  let copy = changes[0].copy()
+  let copy = batch.filter_tables(_ => true).tables[0].changes[0]
   row[0] = Integer(2)
   guard independent.tables[0].changes[0].op is Insert(owned) else {
     fail("missing row")

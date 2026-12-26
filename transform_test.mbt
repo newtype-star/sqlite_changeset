@@ -59,7 +59,7 @@ test "swap provided NOCASE key, preserve absent key and indirect flag" {
 ///|
 test "compact deletes, ordered transforms and independent arrays" {
   let row : Array[Cell] = [Text(b"k"), Null, Integer(2), Blob(b"x")]
-  let t = Table::new("q", column_count=4, pk_columns=[2, 0], changes=[
+  let t = Table::new("q", column_count=4, pk_order=[2, 0], changes=[
     { indirect: false, op: Delete(row), },
     { indirect: true, op: Insert(row), },
   ])

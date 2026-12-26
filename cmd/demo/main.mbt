@@ -5,7 +5,7 @@ let packet : Bytes = b"T\x03\x01\x00\x00t\x00\x17\x00\x01\x00\x00\x00\x00\x00\x0
 
 ///|
 fn transaction(op : @cs.Op) -> @cs.Batch raise @cs.SessionError {
-  let t = @cs.Table::new("t", column_count=3, pk_columns=[0], changes=[
+  let t = @cs.Table::new("t", column_count=3, pk_order=[0], changes=[
     { indirect: false, op, },
   ])
   @cs.Batch::new(Changeset, [t])
@@ -15,7 +15,9 @@ fn transaction(op : @cs.Op) -> @cs.Batch raise @cs.SessionError {
 fn main {
   let batch = @cs.decode(packet)
   let summary = @cs.summarize(packet)
-  println("Detected \{batch.format} for table \{batch.tables[0].name_lossy()}")
+  println(
+    "Detected \{summary.format} for table \{summary.tables[0].name_lossy()}",
+  )
   let patch = batch.to_patchset().encode()
   println(
     "\{summary.wire_bytes} B -> \{summary.patch_bytes} B | save \{summary.wire_bytes - summary.patch_bytes} B | drop \{summary.dropped_old_values} old value",

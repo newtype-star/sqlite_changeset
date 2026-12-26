@@ -96,6 +96,23 @@ test "SQLite 3.53.4 record layouts, optional format and nonzero slice" {
 }
 
 ///|
+test "length provenance stays out of Show and never points past an edited model" {
+  let model = decode(b"T\x80\x02\x01\x00t\x00\x12\x00\x03\x01k\x03\x80\x01v")
+  let canonical = decode(model.encode())
+  assert_eq(model, canonical)
+  assert_eq(Show::to_string(model), Show::to_string(canonical))
+  assert_false(Show::to_string(model).contains("length_notes"))
+  assert_eq(model.lint().map(w => w.column_index), [None, Some(1)])
+  let shorter = model.detach()
+  shorter.tables[0].changes.clear()
+  assert_eq(shorter.lint().map(w => w.code), [NonMinimalLength, EmptyTableGroup])
+  model.tables[0] = decode(b"T\x01\x01t\x00\x12\x00\x03\x01k").tables[0]
+  assert_eq(model.lint().map(w => w.column_index), [None])
+  model.tables.clear()
+  assert_eq(model.lint(), [])
+}
+
+///|
 test "audit every compatible exception without losing source length diagnostics" {
   let raw = b"T\x80\x02\x01\x03\x00\x17\x00\x03\x80\x01a\x03\x01b\x03\x01A\x00T\x02\x01\x01\xff\x00"
   let model = decode(raw)

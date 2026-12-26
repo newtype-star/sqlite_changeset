@@ -87,7 +87,7 @@ test "canonical lengths at every small transition" {
     assert_eq(bytes[8:8 + prefix.length()].to_owned(), prefix)
     assert_eq(bytes[8 + prefix.length():].to_owned(), payload)
   }
-  let table = Table::new("", column_count=128, pk_columns=[127])
+  let table = Table::new("", column_count=128, pk_order=[127])
   assert_true(Batch::new(Changeset, [table]).encode().has_prefix(b"T\x81\x00"))
 }
 
@@ -161,7 +161,7 @@ test "model validation handles all layouts and compact column indices" {
 ///|
 test "size preflight rejects a virtual 2 GiB model before output allocation" {
   let large = Cell::blob(Bytes::make(1048576, 0))
-  let table = Table::new("t", column_count=2048, pk_columns=[0], changes=[
+  let table = Table::new("t", column_count=2048, pk_order=[0], changes=[
     { indirect: false, op: Insert(Array::make(2048, large)), },
   ])
   let e = encoding_error(Batch::new(Changeset, [table]))

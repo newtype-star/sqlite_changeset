@@ -24,6 +24,27 @@ pub impl Show for TableSummary with fn output(self, logger) {
 }
 
 ///|
+pub fn TableSummary::name_utf8(self : TableSummary) -> String? {
+  strict_text(self.raw_name)
+}
+
+///|
+pub fn TableSummary::name_lossy(self : TableSummary) -> String {
+  @utf8.decode_lossy(self.raw_name)
+}
+
+///|
+/// SQL declaration order. The pk_columns field uses physical order.
+pub fn TableSummary::pk_order(self : TableSummary) -> Array[Int32] {
+  declared_keys(self.pk)
+}
+
+///|
+pub fn TableSummary::is_pk(self : TableSummary, col : Int32) -> Bool {
+  is_key_column(self.pk, col)
+}
+
+///|
 /// Counts are for table groups, not distinct names. A positive duplicate
 /// flag is a reason to normalize before inversion, not a proof of conflict.
 #derive(Eq, @debug.Debug)

@@ -20,7 +20,7 @@ fn bench_updates(right~ : Bool = false) -> Batch raise SessionError {
     { indirect: false, op, }
   })
   Batch::new(Changeset, [
-    Table::new("t", column_count=3, pk_columns=[0], changes=rows),
+    Table::new("t", column_count=3, pk_order=[0], changes=rows),
   ])
 }
 
@@ -29,7 +29,7 @@ fn bench_deletes(width : Int32) -> Bytes raise SessionError {
   let table = Table::new(
     "q",
     column_count=width,
-    pk_columns=[width - 1, 0],
+    pk_order=[width - 1, 0],
     changes=Array::makei(1000, i => {
       indirect: false,
       op: PatchDelete([Integer(i.to_int64()), Integer(72)]),

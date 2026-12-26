@@ -51,7 +51,7 @@ fn check_closed(d : StreamDecoder, pos : Int32) -> Unit raise {
 
 ///|
 test "every split, including in names, numbers, sizes and text" {
-  let big = Table::new("记录", column_count=128, pk_columns=[3, 0], changes=[
+  let big = Table::new("记录", column_count=128, pk_order=[3, 0], changes=[
     {
       indirect: true,
       op: Insert(

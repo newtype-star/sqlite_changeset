@@ -138,7 +138,7 @@ fn Change::map_rows(self : Change, f : (Array[Cell]) -> Array[Cell]) -> Change {
 
 ///|
 /// Copy the mutable row arrays, sharing immutable byte views.
-pub fn Change::copy(self : Change) -> Change {
+fn Change::copy(self : Change) -> Change {
   self.map_rows(row => row.copy())
 }
 
@@ -163,21 +163,22 @@ pub impl Show for Table with fn output(self, logger) {
 }
 
 ///|
-/// Provide zero-based column indices in declared primary-key order.
+/// Supply zero-based column indices in SQL PRIMARY KEY order, as returned
+/// by pk_order(). For PRIMARY KEY(c, a) on (a, b, c), pass pk_order=[2, 0].
 pub fn Table::new(
   name : String,
   column_count~ : Int32,
-  pk_columns~ : Array[Int32],
+  pk_order~ : Array[Int32],
   changes~ : Array[Change] = [],
 ) -> Table raise SessionError {
   guard column_count > 0 && column_count <= 32767 else {
     raise session_error(InvalidColumns)
   }
-  guard pk_columns.length() > 0 && pk_columns.length() <= 255 else {
+  guard pk_order.length() > 0 && pk_order.length() <= 255 else {
     raise session_error(InvalidPrimaryKey)
   }
   let pk : Array[Byte] = Array::make(column_count, 0)
-  for ordinal, col in pk_columns {
+  for ordinal, col in pk_order {
     guard col >= 0 && col < column_count && pk[col] == 0 else {
       raise session_error(InvalidPrimaryKey)
     }
@@ -227,15 +228,26 @@ pub fn Table::column_count(self : Table) -> Int32 {
 
 ///|
 pub fn Table::is_pk(self : Table, col : Int32) -> Bool {
-  col >= 0 && col < self.pk.length() && self.pk[col] != 0
+  is_key_column(self.pk, col)
 }
 
 ///|
-/// Zero-based columns in the order a compact patch delete uses.
+fn is_key_column(pk : Bytes, col : Int32) -> Bool {
+  col >= 0 && col < pk.length() && pk[col] != 0
+}
+
+///|
+/// Key columns in ascending physical order, matching compact PatchDelete
+/// values. This is [0, 2] even for PRIMARY KEY(c, a) on (a, b, c).
 pub fn Table::pk_columns(self : Table) -> Array[Int32] {
+  physical_keys(self.pk)
+}
+
+///|
+fn physical_keys(pk : Bytes) -> Array[Int32] {
   let cols = []
-  for i in 0..<self.pk.length() {
-    if self.pk[i] != 0 {
+  for i, ordinal in pk {
+    if ordinal != 0 {
       cols.push(i)
     }
   }
@@ -243,11 +255,17 @@ pub fn Table::pk_columns(self : Table) -> Array[Int32] {
 }
 
 ///|
-/// Declared key order. Equal legacy ordinals tie-break by physical index.
+/// SQL declaration order, suitable for Table::new's pk_order argument.
+/// Equal legacy ordinals tie-break by physical index.
 pub fn Table::pk_order(self : Table) -> Array[Int32] {
-  let cols = self.pk_columns()
+  declared_keys(self.pk)
+}
+
+///|
+fn declared_keys(pk : Bytes) -> Array[Int32] {
+  let cols = physical_keys(pk)
   cols.sort_by((a, b) => {
-    let d = self.pk[a].to_int() - self.pk[b].to_int()
+    let d = pk[a].to_int() - pk[b].to_int()
     if d == 0 {
       a - b
     } else {
@@ -279,7 +297,9 @@ pub impl Eq for Batch with fn equal(a, b) {
 
 ///|
 pub impl Show for Batch with fn output(self, logger) {
-  logger.write_string(@debug.to_string(self))
+  logger.write_string(
+    "Batch(format=\{self.format}, tables=\{@debug.to_string(self.tables)})",
+  )
 }
 
 ///|

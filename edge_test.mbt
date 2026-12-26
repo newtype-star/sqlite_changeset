@@ -52,14 +52,14 @@ test "public diagnostics and data displays keep distinct wire roles visible" {
 ///|
 test "column bounds and budget failures distinguish a header from a row" {
   for count in [-1, 0, 32768] {
-    let result = Ok(Table::new("t", column_count=count, pk_columns=[0])) catch {
+    let result = Ok(Table::new("t", column_count=count, pk_order=[0])) catch {
       e => Err(e.code())
     }
     assert_eq(result, Err(InvalidColumns))
   }
-  let t = Table::new("t", column_count=32767, pk_columns=[32766])
+  let t = Table::new("t", column_count=32767, pk_order=[32766])
   assert_eq(t.column_count(), 32767)
-  let valid = Table::new("t", column_count=1, pk_columns=[0])
+  let valid = Table::new("t", column_count=1, pk_order=[0])
   let group = @sqlite_changeset.Changegroup::new(
     limits=Limits::new(max_bytes=4),
   )
