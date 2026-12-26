@@ -337,28 +337,32 @@ fn key_move(
     source
   }
   if policy == AbortOnConflict && entries is BothBranches(_, b) {
-    let other = b.row.change
-    let alt = match (change.op, other.op) {
-      (Update(..), Delete(_)) => source
-      (Delete(_), Update(..)) => next_key(table, other, columns~)
-      (Update(new~, ..), Update(new=remote, ..)) if column is Some(_) &&
+    let other = match (change.op, b.row.change.op) {
+      (Update(..), Delete(_)) | (Delete(_), Update(..)) => Some(b.row.change)
+      (Update(new~, ..), Update(old~, new=remote)) if column is Some(_) &&
         columns.any(i => {
           remote[i] != Undefined && new[i].compare_storage(remote[i]) != 0
         }) => {
-        // Complete the other private mask with independent local writes.
-        fill_undefined(remote, new)
-        next_key(table, other, columns~)
+        let writes = remote.mapi((i, cell) => {
+          match cell {
+            Undefined => new[i]
+            _ => cell
+          }
+        })
+        Some({ ..b.row.change, op: Update(old~, new=writes), })
       }
-      _ => target
+      _ => None
     }
-    if alt != target {
-      let other_col = key_change_column(other.op, columns).unwrap_or(columns[0])
-      return Some({
-        source,
-        target,
-        column: column.unwrap_or(other_col).min(other_col),
-        alternative: Some(alt),
-      })
+    if other is Some(row) {
+      let alt = next_key(table, row, columns~)
+      if alt != target {
+        let col = match (column, key_change_column(row.op, columns)) {
+          (Some(i), Some(j)) => i.min(j)
+          (Some(i), None) | (None, Some(i)) => i
+          (None, None) => columns[0]
+        }
+        return Some({ source, target, column: col, alternative: Some(alt), })
+      }
     }
   }
   guard column is Some(i) && target != source else { return None }
@@ -366,12 +370,11 @@ fn key_move(
 }
 
 ///|
-/// Counts exclude fixed moves. A stationary choice is represented by its
-/// source, which is always reserved. The representative is first in key order.
+/// The first source can claim a free target unless another move with
+/// a different alternative also needs it under the same preference.
 priv struct Contenders {
-  source : Bytes
-  mut left : Int32
-  mut right : Int32
+  first : Int32
+  mut partner : Bytes?
 }
 
 ///|
@@ -379,20 +382,16 @@ fn ConflictReport::check_target(
   self : ConflictReport,
   tables : (Int32, Int32),
   owners : Map[Bytes, BranchRows],
-  candidates : Map[Bytes, Contenders],
   claim : KeyMove,
+  blocker? : Bytes,
 ) -> Unit {
   let source = owners.at(claim.source)
   let other = match owners.get(claim.target) {
     Some(entry) => entry
     None => {
       owners[claim.target] = source
-      // Even a fixed destination can be taken by a different contender
-      // under each preference. Neither one alone proves a collision.
-      guard candidates.get(claim.target) is Some(c) && c.left > 0 && c.right > 0 else {
-        return
-      }
-      owners.at(c.source)
+      guard blocker is Some(key) else { return }
+      owners.at(key)
     }
   }
   let rows = match (source, other) {
@@ -462,47 +461,61 @@ fn ConflictReport::merge_table(
       moves.push(item)
     }
     if materialize {
-      append_change(
-        table.changes,
-        change,
-        if claim is Some(_) {
-          None
-        } else {
-          deletion
-        },
-        copy_rows=false,
-      )
+      let replacement = if claim is None { deletion } else { None }
+      append_change(table.changes, change, replacement, copy_rows=false)
     }
   }
   if moves.is_empty() {
     return table
   }
   // Stable ownership for simultaneous moves, independent of branch order.
-  // A choice is blocked only if both candidate keys are already reserved
-  // or shared by another move under the corresponding preference.
   moves.sort_by((a, b) => a.source.lexical_compare(b.source))
-  let choices : Map[(Bytes, Bytes), KeyMove] = Map([])
-  let candidates : Map[Bytes, Contenders] = Map([])
-  for claim in moves {
-    if claim.alternative is Some(alt) {
-      fn empty() -> Contenders {
-        { source: claim.source, left: 0, right: 0, }
+  if policy != AbortOnConflict {
+    for claim in moves {
+      self.check_target(tables, owners, claim)
+    }
+    return table
+  }
+  let choices : Array[KeyMove] = []
+  let left : Map[Bytes, Contenders] = Map([])
+  let right : Map[Bytes, Contenders] = Map([])
+  for i, claim in moves {
+    guard claim.alternative is Some(alt) else { continue }
+    fn register(
+      index : Map[Bytes, Contenders],
+      key : Bytes,
+      other : Bytes,
+    ) -> Unit {
+      guard key != claim.source else { return }
+      let c = index.get_or_init(key, () => { first: i, partner: Some(other), })
+      if c.partner != Some(other) {
+        c.partner = None
       }
-      candidates.get_or_init(claim.target, empty).left += 1
-      candidates.get_or_init(alt, empty).right += 1
-      if claim.target != claim.source && alt != claim.source {
-        choices[(claim.target, alt)] = claim
-      }
+    }
+    register(left, claim.target, alt)
+    register(right, alt, claim.target)
+    if claim.target != claim.source && alt != claim.source {
+      choices.push(claim)
     }
   }
   for claim in moves {
-    if claim.alternative is None {
-      self.check_target(tables, owners, candidates, claim)
+    guard claim.alternative is None else { continue }
+    // Different sources can block a fixed move under the two preferences.
+    let blocker = match (left.get(claim.target), right.get(claim.target)) {
+      (Some(a), Some(b)) => Some(moves[a.first.min(b.first)].source)
+      _ => None
     }
+    self.check_target(tables, owners, claim, blocker?)
   }
-  for (first, second), claim in choices {
-    if (owners.contains(first) || candidates.at(first).left > 1) &&
-      (owners.contains(second) || candidates.at(second).right > 1) &&
+  for claim in choices {
+    fn blocked(key : Bytes, c : Contenders) -> Bool {
+      owners.contains(key) ||
+      moves[c.first].source != claim.source ||
+      c.partner is None
+    }
+    let alt = claim.alternative.unwrap()
+    if blocked(claim.target, left.at(claim.target)) &&
+      blocked(alt, right.at(alt)) &&
       owners.at(claim.source) is BothBranches(a, b) {
       self.note(
         BaselineMismatch,
@@ -584,8 +597,9 @@ pub fn analyze_conflicts(
 /// can pick one insert, resolve update versus delete, or select disputed
 /// columns of two updates. All independent writes survive. A schema or
 /// baseline contradiction fails the whole operation under every policy.
-/// On an unresolved conflict, on_conflict receives the complete report for
-/// this policy before the error is raised. Validation errors have no report.
+/// on_conflict runs only when an unresolved conflict or a schema or baseline
+/// contradiction blocks the merge. Policy-resolved conflicts are returned
+/// in MergeResult.report. Validation errors have no report.
 /// Error locations refer to the normalized local side of a conflict.
 pub fn merge_three_way(
   lhs : Batch,

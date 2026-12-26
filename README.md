@@ -42,6 +42,10 @@ test "compose two local transactions before merging a remote edit" {
       ]),
     },
   ])
+  let bytes = merged.batch.encode()
+  assert_eq(@sqlite_changeset.decode(bytes).invert().invert(), merged.batch)
+  assert_eq(@sqlite_changeset.summarize(bytes).dropped_old_values, 2)
+  assert_eq(merged.batch.to_patchset().encode().length(), 24)
 }
 ```
 
@@ -135,7 +139,7 @@ Normalize sequential packets before rollback. A duplicate group warning is a use
 
 ## Verification
 
-Local release runs used Windows x64 for wasm, wasm-gc and JS, plus Linux under WSL with GCC 15.2.0 for native. Each backend passed 84 tests, including the three examples above, and printed the same demo output. All 275 binary commands produced identical results on all four. These are local results. The [workflow](https://github.com/newtype-star/sqlite_changeset/blob/main/.github/workflows/ci.yml) runs the gates on Linux.
+Local release tests passed on all four targets under WSL Linux with GCC 15.2.0, and on wasm, wasm-gc and JS under Windows x64. Each target passed 86 tests, including the three examples above, and printed the same demo output. All 275 binary commands produced identical results on all four. These are local results. The [workflow](https://github.com/newtype-star/sqlite_changeset/blob/main/.github/workflows/ci.yml) runs the gates on Linux.
 
 | Check | Observed with seed 39 |
 | --- | --- |
@@ -145,7 +149,7 @@ Local release runs used Windows x64 for wasm, wasm-gc and JS, plus Linux under W
 | Streaming | 37 bytewise inputs, 16 known faults, 256 randomly split packets and 256 truncated counterparts |
 | Robustness | 10,000 deterministic perturbations and 1,125 prefixes in each of Compatible and Strict, 10/10 logic mutations detected |
 | Native SQLite C reference | 142 byte comparisons passed, covering 86 inversions, 28 T and 28 P compositions within shared semantics |
-| Instrumented library | 1,483/1,493 points (99.33%) on wasm, excluding the separately executed demo |
+| Instrumented library | 1,495/1,506 points (99.27%) on wasm, excluding the separately executed demo |
 
 A separate Windows run with seed `20261227` passed 10,000 distinct changesets and corresponding patchsets, 5,000 chains (20,000 transactions), 1,100 branch pairs, 512 randomly chunked packets with matching truncations and 50,000 perturbations. The failure reducer also preserved the requested `InvalidTag` while removing superfluous bytes. See the [exact commands](https://github.com/newtype-star/sqlite_changeset/blob/main/harness/README.md#extended-run) to reproduce it.
 
@@ -155,18 +159,18 @@ Mean elapsed time for a complete 1,000-row operation on a Core Ultra 5 225H, rel
 
 | Operation | wasm | wasm-gc | js | native |
 | --- | ---: | ---: | ---: | ---: |
-| Decode T | 405.84 µs | 148.93 µs | 283.56 µs | 258.51 µs |
-| Summarize T | 395.21 µs | 110.02 µs | 270.02 µs | 158.25 µs |
-| Stream T at 4 KiB | 452.04 µs | 148.06 µs | 337.93 µs | 291.32 µs |
-| Merge disjoint updates | 1.70 ms | 528.70 µs | 1.13 ms | 1.28 ms |
+| Decode T | 393.35 µs | 147.46 µs | 277.83 µs | 257.96 µs |
+| Summarize T | 421.18 µs | 155.07 µs | 236.42 µs | 156.29 µs |
+| Stream T at 4 KiB | 431.10 µs | 172.35 µs | 341.01 µs | 292.83 µs |
+| Merge disjoint updates | 1.70 ms | 533.11 µs | 1.14 ms | 1.27 ms |
 
 Node 24.22.1, 200,000 INSERTs, 14,200,007 input bytes. Median of seven rounds with one result retained per process. The input is already live. GC deltas are noisy and do not measure peak memory.
 
 | Operation | Additional heap after GC | Throughput |
 | --- | ---: | ---: |
-| Decode | 90,118,488 B | 156.95 MiB/s |
-| Summarize | 10,656 B | 286.13 MiB/s |
-| Stream and consume | 23,912 B | 172.86 MiB/s |
+| Decode | 90,118,488 B | 148.18 MiB/s |
+| Summarize | 12,072 B | 222.65 MiB/s |
+| Stream and consume | 17,264 B | 182.61 MiB/s |
 
 See [all 12 benchmarks and methodology](docs/benchmarks.md), the [verification commands](https://github.com/newtype-star/sqlite_changeset/blob/main/harness/README.md) and the [generated interface](pkg.generated.mbti).
 

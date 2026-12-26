@@ -747,26 +747,67 @@ test "collision columns use the first logical move even with a repeated composit
 }
 
 ///|
-test "both policies can assemble destinations already claimed by another disputed move" {
-  fn branch(values : Array[Cell]) -> Batch {
-    let rows = [
-      cg_row(Update(old=[Integer(1), Integer(10), Integer(20)], new=values)),
-      cg_row(Update(old=[Integer(2), Integer(11), Integer(21)], new=values)),
-    ]
+fn check_shared_moves(
+  n : Int32,
+  occupied : Bool,
+  blocked : Array[Int32],
+) -> Unit raise {
+  fn branch(values : Array[Cell], key : Int64) -> Batch {
+    let rows = Array::makei(n, i => {
+      let k = i.to_int64()
+      cg_row(
+        Update(old=[Integer(k), Integer(9 + k), Integer(19 + k)], new=values),
+      )
+    })
+    if occupied {
+      rows.push(cg_row(Insert([Integer(key), Integer(12), Integer(22)])))
+    }
     Batch::new(Changeset, [cg_table(rows, pk=b"\x01\x02\x03")])
   }
-  let a = branch([Integer(3), Integer(12), Undefined])
-  let b = branch([Integer(4), Undefined, Integer(22)])
+  let a = branch([Integer(3), Integer(12), Undefined], 4)
+  let b = branch([Integer(4), Undefined, Integer(22)], 3)
   for (lhs, rhs) in [(a, b), (b, a)] {
     let report = analyze_conflicts(lhs, rhs)
-    assert_eq(report.conflicts.map(c => c.kind), [
-      UpdateUpdateColumn,
-      UpdateUpdateColumn,
-      BaselineMismatch,
-    ])
+    let collisions = report.conflicts.filter(c => c.kind == BaselineMismatch)
+    assert_eq(
+      report.conflicts.filter(c => c.kind == UpdateUpdateColumn).length(),
+      n,
+    )
+    assert_eq(
+      collisions.map(c => {
+        (c.local_change_index, c.remote_change_index, c.column_index)
+      }),
+      blocked.map(i => (Some(i), Some(i), Some(0))),
+    )
+    let reports = []
+    let outcome = Ok(
+      merge_three_way(lhs, rhs, policy=AbortOnConflict, on_conflict=r => {
+        reports.push(r)
+      }),
+    ) catch {
+      e => Err(e)
+    }
+    guard outcome is Err(e) else { fail("accepted colliding moves") }
+    assert_eq(e.code(), MergeConflict)
+    assert_eq(reports, [report])
     ignore(expect_merge_failure(lhs, rhs, PreferRemote))
     ignore(expect_merge_failure(lhs, rhs, PreferLocal))
   }
+}
+
+///|
+test "two disputed moves share one pair of free destinations" {
+  check_shared_moves(2, false, [1])
+}
+
+///|
+test "each move colliding with two occupied destinations is reported" {
+  check_shared_moves(2, true, [0, 1])
+}
+
+///|
+test "only the first of three moves can claim the same free destinations" {
+  check_shared_moves(3, false, [1, 2])
 }
 
 ///|

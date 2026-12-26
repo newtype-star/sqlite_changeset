@@ -211,35 +211,56 @@ test "two patch replacements compare the original compact keys in physical colum
 }
 
 ///|
-test "returning a moved composite key restores its physical replacement" {
-  let before = cg_row(Delete([Integer(1), Integer(2), Blob(b"keep")]))
-  let fresh = cg_row(Insert([Cell::real(1.0), Integer(2), Blob(b"keep")]))
-  fn packet(rows : Array[Change]) -> Batch {
-    Batch::new(Changeset, [cg_table(rows, pk=b"\x01\x02\x00")])
-  }
-  fn step(a : Int64, b : Int64) -> Batch {
-    packet([
-      cg_row(
-        Update(old=[Cell::real(1.0), Integer(a), Undefined], new=[
-          Undefined,
-          Integer(b),
-          Undefined,
-        ]),
-      ),
-    ])
-  }
-  let pair = packet([before, fresh])
+test "moving a retyped composite key leaves unrelated writes to the other branch" {
+  let pk = b"\x01\x02\x00"
+  let old : Array[Cell] = [Integer(1), Integer(2), Text(b"keep")]
+  let real = Cell::real(1.0)
+  let lhs = Batch::new(Changeset, [
+    cg_table(
+      [
+        cg_row(Delete(old)),
+        cg_row(Insert([real, Integer(2), Text(b"keep")])),
+        cg_row(
+          Update(old=[real, Integer(2), Undefined], new=[
+            Undefined,
+            Integer(3),
+            Undefined,
+          ]),
+        ),
+      ],
+      pk~,
+    ),
+  ])
   let g = @sqlite_changeset.Changegroup::new()
-  g.add_batch(pair)
-  g.add_batch(step(2, 3))
+  g.add_batch(lhs)
   assert_eq(g.stats().output_changes, 1)
+  assert_eq(
+    g.output(),
+    branch_log(
+      Update(old=[Integer(1), Integer(2), Undefined], new=[
+        real,
+        Integer(3),
+        Undefined,
+      ]),
+      pk~,
+    ),
+  )
   let replay = @sqlite_changeset.Changegroup::new()
   replay.add_bytes(g.encode())
   assert_eq(replay.output(), g.output())
-  for group in [g, replay] {
-    group.add_batch(step(3, 2))
-    assert_eq(group.output(), pair)
-    assert_eq(group.stats().output_changes, 2)
+  let remote = branch_log(
+    Update(old~, new=[Undefined, Undefined, Text(b"remote")]),
+    pk~,
+  )
+  let report = analyze_conflicts(lhs, remote)
+  assert_eq(report.conflicts, [])
+  assert_eq(report.resolved.map(c => c.kind), [DisjointUpdateAutoMerged])
+  let expected = branch_log(
+    Update(old~, new=[real, Integer(3), Text(b"remote")]),
+    pk~,
+  )
+  for policy in [ConflictPolicy::AbortOnConflict, PreferLocal] {
+    assert_eq(merge_three_way(lhs, remote, policy~).batch, expected)
   }
 }
 

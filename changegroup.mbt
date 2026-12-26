@@ -458,8 +458,6 @@ fn GroupEdit::add(
             None
           }
         }
-        (Update(old~, ..), Update(..)) if row.current != row.original &&
-          !old.contains(Undefined) => Some(Delete(old))
         (_, Update(..) | PatchUpdate(_)) => row.replacement
         _ => None
       }
@@ -478,29 +476,11 @@ fn GroupEdit::add(
       }
     }
   }
-  let mut composed = prior is Some(_)
-  if replacement is Some(Delete(before)) && change.op is Update(old~, new~) {
-    if destination != original {
-      // A composite key can move one component while retaining a numeric
-      // retyping on another. Keep its full image in this single UPDATE so
-      // regrouping and undoing the move can recover the replacement.
-      if columns.any(i => {
-          new[i] != Undefined &&
-          new[i] != before[i] &&
-          new[i].compare_storage(before[i]) == 0
-        }) {
-        for i, cell in old {
-          if cell == Undefined {
-            old[i] = before[i]
-            new[i] = before[i]
-          }
-        }
-        composed = false
-      }
-      replacement = None
-    } else if !columns.any(i => new[i] != Undefined) {
-      replacement = None
-    }
+  let composed = prior is Some(_)
+  if replacement is Some(_) &&
+    change.op is Update(new~, ..) &&
+    (destination != original || !columns.any(i => new[i] != Undefined)) {
+    replacement = None
   }
   if replacement is Some(_) {
     self.extra_records += 1

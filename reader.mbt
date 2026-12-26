@@ -295,12 +295,7 @@ fn Reader::read_pk(
   next : Int32,
 ) -> Unit raise SessionError {
   self.pk = bytes.to_owned()
-  self.keys = []
-  for i in 0..<self.pk.length() {
-    if self.pk[i] != 0 {
-      self.keys.push(i)
-    }
-  }
+  self.keys = physical_keys(self.pk)
   if self.keys.is_empty() ||
     self.keys.length() > 255 ||
     (self.strict && !dense_keys(self.pk, self.keys)) {
