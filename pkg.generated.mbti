@@ -6,9 +6,13 @@ import {
 }
 
 // Values
+pub fn analyze_conflicts(Batch, Batch, limits? : Limits) -> ConflictReport raise SessionError
+
 pub fn decode(BytesView, format? : Format, mode? : DecodeMode, limits? : Limits) -> Batch raise SessionError
 
 pub fn detect_format(BytesView) -> Format?
+
+pub fn merge_three_way(Batch, Batch, policy~ : ConflictPolicy, limits? : Limits) -> MergeResult raise SessionError
 
 pub fn summarize(BytesView, format? : Format, mode? : DecodeMode, limits? : Limits) -> Summary raise SessionError
 
@@ -110,6 +114,51 @@ pub struct ChangegroupStats {
 pub impl Show for ChangegroupStats
 
 #derive(Eq, @debug.Debug)
+pub struct Conflict {
+  kind : ConflictKind
+  local_table_index : Int32
+  remote_table_index : Int32
+  local_change_index : Int32?
+  remote_change_index : Int32?
+  column_index : Int32?
+}
+pub impl Show for Conflict
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ConflictKind {
+  InsertInsert
+  UpdateDelete
+  DeleteUpdate
+  UpdateUpdateColumn
+  SchemaMismatch
+  BaselineMismatch
+  InsertUpdate
+  UpdateInsert
+  InsertDelete
+  DeleteInsert
+  DisjointUpdateAutoMerged
+  ConvergentDelete
+  IdenticalInsert
+  ConvergentUpdateColumn
+}
+pub impl Show for ConflictKind
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ConflictPolicy {
+  AbortOnConflict
+  PreferLocal
+  PreferRemote
+}
+pub impl Show for ConflictPolicy
+
+#derive(Eq, @debug.Debug)
+pub struct ConflictReport {
+  conflicts : Array[Conflict]
+  resolved : Array[Conflict]
+}
+pub impl Show for ConflictReport
+
+#derive(Eq, @debug.Debug)
 pub(all) enum DecodeMode {
   Compatible
   Strict
@@ -189,6 +238,13 @@ pub(all) struct LintWarning {
   column_index : Int32?
 }
 pub impl Show for LintWarning
+
+#derive(Eq, @debug.Debug)
+pub struct MergeResult {
+  batch : Batch
+  report : ConflictReport
+}
+pub impl Show for MergeResult
 
 #derive(Eq, @debug.Debug)
 pub(all) enum Op {
