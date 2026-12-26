@@ -75,6 +75,7 @@ async function compile() {
   const lib = await import(pathToFileURL(artifact.path))
   return {
     lib,
+    artifact: pathToFileURL(artifact.path).href,
     codec(bytes, patch) {
       const { integer, frame, rest } = unpack(lib.codec(bytes, patch))
       const result = {

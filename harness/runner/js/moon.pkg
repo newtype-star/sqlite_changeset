@@ -1,5 +1,6 @@
 import {
   "newtype-star/session_oracle" @runner,
+  "newtype-star/sqlite_changeset" @cs,
 }
 
 options(
