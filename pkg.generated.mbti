@@ -32,11 +32,17 @@ pub struct Batch {
   tables : Array[Table]
   // private fields
 }
+pub fn Batch::concat(Self, Self) -> Self raise SessionError
 pub fn Batch::detach(Self) -> Self
 #as_free_fn
 pub fn Batch::encode(Self) -> Bytes raise SessionError
+pub fn Batch::filter_tables(Self, (Table) -> Bool) -> Self
+#as_free_fn
+pub fn Batch::invert(Self) -> Self raise SessionError
 pub fn Batch::lint(Self) -> Array[LintWarning]
 pub fn Batch::new(Format, Array[Table]) -> Self
+#as_free_fn
+pub fn Batch::to_patchset(Self) -> Self raise SessionError
 pub impl Eq for Batch
 pub impl Show for Batch
 
