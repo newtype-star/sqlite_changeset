@@ -804,3 +804,70 @@ test "a disputed move can collide with different rows under the two preferences"
     ignore(expect_merge_failure(l, r, PreferRemote))
   }
 }
+
+///|
+test "a fixed composite destination is blocked by different moves under either preference" {
+  fn shift(k : Int64, x : Cell, y : Cell) -> Change {
+    cg_row(Update(old=[Integer(k), Integer(k * 10)], new=[x, y]))
+  }
+  fn packet(rows : Array[Change]) -> Batch {
+    Batch::new(Changeset, [cg_table(rows, pk=b"\x01\x02")])
+  }
+  for i in 0..<3 {
+    fn other(k : Int64) -> Change {
+      match i {
+        0 => shift(k, Integer(k + 5), Integer(43))
+        1 => shift(k, Integer(k), Integer(k * 10))
+        _ => cg_row(Delete([Integer(k), Integer(k * 10)]))
+      }
+    }
+    // Row 3 combines into (4, 42). Row 1 takes that destination only
+    // under PreferLocal and row 2 only under PreferRemote.
+    let a = packet([
+      shift(1, Integer(4), Integer(42)),
+      other(2),
+      shift(3, Undefined, Integer(42)),
+    ])
+    let b = packet([
+      other(1),
+      shift(2, Integer(4), Integer(42)),
+      shift(3, Integer(4), Undefined),
+    ])
+    for (l, r) in [(a, b), (b, a)] {
+      let collisions = analyze_conflicts(l, r).conflicts.filter(c => {
+        c.kind == BaselineMismatch
+      })
+      assert_eq(
+        collisions.map(c => {
+          (c.local_change_index, c.remote_change_index, c.column_index)
+        }),
+        [(Some(2), Some(2), Some(0))],
+      )
+      ignore(expect_merge_failure(l, r, PreferLocal))
+      ignore(expect_merge_failure(l, r, PreferRemote))
+    }
+    b.tables[0].changes[1] = shift(2, Integer(4), Integer(41))
+    assert_false(
+      analyze_conflicts(a, b).conflicts.any(c => c.kind == BaselineMismatch),
+    )
+    ignore(merge_three_way(a, b, policy=PreferRemote))
+    ignore(expect_merge_failure(a, b, PreferLocal))
+  }
+  // Each preference can also fail on a different source. There is then
+  // no single blocked row to blame in the policy-independent report.
+  let a = packet([
+    shift(1, Integer(3), Integer(30)),
+    shift(2, Integer(5), Integer(50)),
+    cg_row(Insert([Integer(4), Integer(40)])),
+  ])
+  let b = packet([
+    shift(1, Integer(6), Integer(60)),
+    shift(2, Integer(4), Integer(40)),
+    cg_row(Insert([Integer(3), Integer(30)])),
+  ])
+  assert_false(
+    analyze_conflicts(a, b).conflicts.any(c => c.kind == BaselineMismatch),
+  )
+  ignore(expect_merge_failure(a, b, PreferLocal))
+  ignore(expect_merge_failure(a, b, PreferRemote))
+}

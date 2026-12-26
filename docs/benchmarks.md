@@ -8,18 +8,18 @@ Each entry is the mean ± standard deviation reported by `moon bench` over ten b
 
 | Operation | wasm | wasm-gc | js | native |
 | --- | ---: | ---: | ---: | ---: |
-| Decode T | 510.85 µs ± 30.28 µs | 181.18 µs ± 18.05 µs | 318.88 µs ± 23.92 µs | 289.29 µs ± 19.91 µs |
-| Summarize T | 471.10 µs ± 52.92 µs | 145.34 µs ± 18.30 µs | 307.83 µs ± 32.70 µs | 171.04 µs ± 9.83 µs |
-| Stream T, 4 KiB | 520.34 µs ± 37.17 µs | 217.20 µs ± 17.69 µs | 410.71 µs ± 31.90 µs | 311.45 µs ± 5.13 µs |
-| Encode T | 100.79 µs ± 8.72 µs | 81.11 µs ± 3.85 µs | 362.06 µs ± 33.66 µs | 68.22 µs ± 19.22 µs |
-| Invert T | 272.97 µs ± 19.28 µs | 67.60 µs ± 2.47 µs | 110.91 µs ± 8.80 µs | 144.71 µs ± 1.88 µs |
-| Project T to P | 149.81 µs ± 5.88 µs | 67.90 µs ± 16.32 µs | 107.21 µs ± 9.57 µs | 99.73 µs ± 3.90 µs |
-| Summarize P DELETE, C = 8 | 247.94 µs ± 20.22 µs | 66.79 µs ± 7.59 µs | 240.54 µs ± 69.74 µs | 85.88 µs ± 2.10 µs |
-| Summarize P DELETE, C = 128 | 250.61 µs ± 23.14 µs | 66.59 µs ± 5.04 µs | 182.29 µs ± 24.67 µs | 84.48 µs ± 1.29 µs |
-| Summarize P DELETE, C = 2,000 | 233.05 µs ± 16.53 µs | 81.11 µs ± 10.31 µs | 216.13 µs ± 36.40 µs | 85.98 µs ± 1.49 µs |
-| Compose with inverse | 1.67 ms ± 199.39 µs | 694.61 µs ± 55.71 µs | 1.30 ms ± 142.83 µs | 867.48 µs ± 66.46 µs |
-| Analyze disjoint updates | 1.84 ms ± 109.87 µs | 625.73 µs ± 72.33 µs | 1.39 ms ± 114.75 µs | 999.15 µs ± 18.17 µs |
-| Merge disjoint updates | 2.17 ms ± 105.51 µs | 659.80 µs ± 49.11 µs | 1.38 ms ± 87.59 µs | 1.33 ms ± 103.11 µs |
+| Decode T | 405.84 µs ± 36.03 µs | 148.93 µs ± 13.45 µs | 283.56 µs ± 7.47 µs | 258.51 µs ± 9.20 µs |
+| Summarize T | 395.21 µs ± 14.08 µs | 110.02 µs ± 3.07 µs | 270.02 µs ± 25.53 µs | 158.25 µs ± 3.95 µs |
+| Stream T, 4 KiB | 452.04 µs ± 32.37 µs | 148.06 µs ± 6.61 µs | 337.93 µs ± 11.96 µs | 291.32 µs ± 3.23 µs |
+| Encode T | 82.46 µs ± 2.66 µs | 72.92 µs ± 3.28 µs | 296.97 µs ± 33.05 µs | 47.30 µs ± 791.49 ns |
+| Invert T | 205.52 µs ± 7.80 µs | 60.05 µs ± 3.33 µs | 99.00 µs ± 4.72 µs | 143.30 µs ± 4.34 µs |
+| Project T to P | 138.04 µs ± 4.35 µs | 52.61 µs ± 1.84 µs | 77.96 µs ± 5.16 µs | 92.00 µs ± 1.55 µs |
+| Summarize P DELETE, C = 8 | 206.10 µs ± 8.13 µs | 69.61 µs ± 4.70 µs | 154.91 µs ± 11.93 µs | 82.72 µs ± 1.12 µs |
+| Summarize P DELETE, C = 128 | 205.74 µs ± 8.21 µs | 69.57 µs ± 7.14 µs | 156.78 µs ± 8.98 µs | 82.06 µs ± 1.28 µs |
+| Summarize P DELETE, C = 2,000 | 225.53 µs ± 9.93 µs | 73.05 µs ± 4.33 µs | 164.62 µs ± 18.83 µs | 83.62 µs ± 1.16 µs |
+| Compose with inverse | 1.29 ms ± 76.96 µs | 546.49 µs ± 56.43 µs | 1.24 ms ± 42.62 µs | 866.20 µs ± 22.50 µs |
+| Analyze disjoint updates | 1.52 ms ± 24.61 µs | 608.35 µs ± 58.24 µs | 1.20 ms ± 64.37 µs | 957.77 µs ± 8.33 µs |
+| Merge disjoint updates | 1.70 ms ± 36.20 µs | 528.70 µs ± 48.02 µs | 1.13 ms ± 29.68 µs | 1.28 ms ± 26.13 µs |
 
 [Benchmark input and closures](../codec_bench_test.mbt) are separate from the verifier. There are no queries, file reads or fixture construction in the timed closures.
 
@@ -40,8 +40,8 @@ Run `node --expose-gc harness/mem_bench.mjs`. [The probe](https://github.com/new
 
 | Result held after GC | Extra heapUsed, bytes | Extra arrayBuffers, bytes | Elapsed, ms | Input MiB/s |
 | --- | ---: | ---: | ---: | ---: |
-| Decoded batch | 90,118,488 | 0 | 103.947 | 130.28 |
-| Summary for one group | 11,048 | 0 | 83.378 | 162.42 |
-| Finished decoder, 4 KiB chunks | 23,984 | 0 | 92.333 | 146.67 |
+| Decoded batch | 90,118,488 | 0 | 86.284 | 156.95 |
+| Summary for one group | 10,656 | 0 | 47.329 | 286.13 |
+| Finished decoder, 4 KiB chunks | 23,912 | 0 | 78.342 | 172.86 |
 
 The timer excludes the explicit GC passes. Each process checks the retained row count after collection. Stream events are consumed immediately. Keeping events or a borrowed payload changes the result. This measures **retention**, not peak allocation, RSS or the cost of storing the input itself. Small deltas include GC and JIT noise and can be negative. The probe prints every sample. For other workloads, use `--rows N --chunk N --rounds N`.

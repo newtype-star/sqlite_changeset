@@ -288,9 +288,8 @@ fn ConflictReport::merge_row(
     _ => BaselineMismatch
   }
   self.note(conflict, tables, rows~)
-  if policy == AbortOnConflict {
-    return None
-  }
+  // Keep both possible moves visible to the preflight. An update versus
+  // a delete reserves its new key only under the update's preference.
   match conflict {
     InsertInsert | UpdateDelete | DeleteUpdate =>
       Some((winner.change, winner.replacement))
@@ -331,37 +330,48 @@ fn key_move(
   columns : Array[Int32],
   policy : ConflictPolicy,
 ) -> KeyMove? {
-  guard key_change_column(change.op, columns) is Some(column) else {
-    return None
+  let column = key_change_column(change.op, columns)
+  let target = if column is Some(_) {
+    next_key(table, change, columns~)
+  } else {
+    source
   }
-  let target = next_key(table, change, columns~)
-  if target == source {
-    return None
-  }
-  if policy == AbortOnConflict &&
-    entries is BothBranches(_, b) &&
-    change.op is Update(new~, ..) &&
-    b.row.change.op is Update(new=remote, ..) &&
-    columns.any(i => {
-      remote[i] != Undefined && new[i].compare_storage(remote[i]) != 0
-    }) {
-    // Complete the other private mask with independent local writes.
-    fill_undefined(remote, new)
-    let alt = next_key(table, b.row.change, columns~)
-    if alt == source {
-      return None
+  if policy == AbortOnConflict && entries is BothBranches(_, b) {
+    let other = b.row.change
+    let alt = match (change.op, other.op) {
+      (Update(..), Delete(_)) => source
+      (Delete(_), Update(..)) => next_key(table, other, columns~)
+      (Update(new~, ..), Update(new=remote, ..)) if column is Some(_) &&
+        columns.any(i => {
+          remote[i] != Undefined && new[i].compare_storage(remote[i]) != 0
+        }) => {
+        // Complete the other private mask with independent local writes.
+        fill_undefined(remote, new)
+        next_key(table, other, columns~)
+      }
+      _ => target
     }
-    let other_col = key_change_column(b.row.change.op, columns).unwrap_or(
-      column,
-    )
-    return Some({
-      source,
-      target,
-      column: column.min(other_col),
-      alternative: Some(alt),
-    })
+    if alt != target {
+      let other_col = key_change_column(other.op, columns).unwrap_or(columns[0])
+      return Some({
+        source,
+        target,
+        column: column.unwrap_or(other_col).min(other_col),
+        alternative: Some(alt),
+      })
+    }
   }
-  Some({ source, target, column, alternative: None, })
+  guard column is Some(i) && target != source else { return None }
+  Some({ source, target, column: i, alternative: None, })
+}
+
+///|
+/// Counts exclude fixed moves. A stationary choice is represented by its
+/// source, which is always reserved. The representative is first in key order.
+priv struct Contenders {
+  source : Bytes
+  mut left : Int32
+  mut right : Int32
 }
 
 ///|
@@ -369,22 +379,31 @@ fn ConflictReport::check_target(
   self : ConflictReport,
   tables : (Int32, Int32),
   owners : Map[Bytes, BranchRows],
+  candidates : Map[Bytes, Contenders],
   claim : KeyMove,
 ) -> Unit {
   let source = owners.at(claim.source)
-  if owners.get(claim.target) is Some(other) {
-    let rows = match (source, other) {
-      (BothBranches(l, r), BothBranches(_, _)) => (l.position, r.position)
-      (LocalOnly(l) | BothBranches(l, _), RemoteOnly(r) | BothBranches(_, r))
-      | (RemoteOnly(r), LocalOnly(l) | BothBranches(l, _))
-      | (BothBranches(_, r), LocalOnly(l)) => (l.position, r.position)
-      // A single normalized branch cannot collide with itself.
-      _ => return
+  let other = match owners.get(claim.target) {
+    Some(entry) => entry
+    None => {
+      owners[claim.target] = source
+      // Even a fixed destination can be taken by a different contender
+      // under each preference. Neither one alone proves a collision.
+      guard candidates.get(claim.target) is Some(c) && c.left > 0 && c.right > 0 else {
+        return
+      }
+      owners.at(c.source)
     }
-    self.note(BaselineMismatch, tables, rows~, column=claim.column)
-  } else {
-    owners[claim.target] = source
   }
+  let rows = match (source, other) {
+    (BothBranches(l, r), BothBranches(_, _)) => (l.position, r.position)
+    (LocalOnly(l) | BothBranches(l, _), RemoteOnly(r) | BothBranches(_, r))
+    | (RemoteOnly(r), LocalOnly(l) | BothBranches(l, _))
+    | (BothBranches(_, r), LocalOnly(l)) => (l.position, r.position)
+    // A single normalized branch cannot collide with itself.
+    _ => return
+  }
+  self.note(BaselineMismatch, tables, rows~, column=claim.column)
 }
 
 ///|
@@ -463,20 +482,27 @@ fn ConflictReport::merge_table(
   // or shared by another move under the corresponding preference.
   moves.sort_by((a, b) => a.source.lexical_compare(b.source))
   let choices : Map[(Bytes, Bytes), KeyMove] = Map([])
-  let local_shared : Map[Bytes, Bool] = Map([])
-  let remote_shared : Map[Bytes, Bool] = Map([])
+  let candidates : Map[Bytes, Contenders] = Map([])
   for claim in moves {
     if claim.alternative is Some(alt) {
-      local_shared[claim.target] = local_shared.contains(claim.target)
-      remote_shared[alt] = remote_shared.contains(alt)
-      choices[(claim.target, alt)] = claim
-    } else {
-      self.check_target(tables, owners, claim)
+      fn empty() -> Contenders {
+        { source: claim.source, left: 0, right: 0, }
+      }
+      candidates.get_or_init(claim.target, empty).left += 1
+      candidates.get_or_init(alt, empty).right += 1
+      if claim.target != claim.source && alt != claim.source {
+        choices[(claim.target, alt)] = claim
+      }
+    }
+  }
+  for claim in moves {
+    if claim.alternative is None {
+      self.check_target(tables, owners, candidates, claim)
     }
   }
   for (first, second), claim in choices {
-    if (owners.contains(first) || local_shared.at(first)) &&
-      (owners.contains(second) || remote_shared.at(second)) &&
+    if (owners.contains(first) || candidates.at(first).left > 1) &&
+      (owners.contains(second) || candidates.at(second).right > 1) &&
       owners.at(claim.source) is BothBranches(a, b) {
       self.note(
         BaselineMismatch,
