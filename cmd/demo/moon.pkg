@@ -1,0 +1,6 @@
+import {
+  "newtype-star/sqlite_changeset" @cs,
+  "moonbitlang/core/encoding/hex",
+}
+
+pkgtype(kind: "executable")
