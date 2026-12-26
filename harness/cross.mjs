@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, constants, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { branches, chain, fixtures } from './scenarios.mjs'
+import { branches, chain, fixtures, replacements } from './scenarios.mjs'
 import { fixedErrors } from './robustness.mjs'
 import { random, sameBytes } from './sqlite.mjs'
 
@@ -28,6 +28,14 @@ function cases(frames, seed) {
   for (let i = 0; i < 15; i++) {
     const { pairs } = chain(i, random(seed, i))
     for (const fmt of ['t', 'p']) add([3], frames(pairs.map(p => p[fmt])), fmt === 'p')
+  }
+  for (const { log, edit } of replacements()) {
+    for (const fmt of ['t', 'p']) {
+      const packets = log.map(p => p[fmt])
+      add([3], frames(packets.slice(0, 3)), fmt === 'p')
+      const branch = Buffer.concat(packets.slice(0, 2))
+      add([4, 5, 6], frames([branch, edit[fmt]]), fmt === 'p')
+    }
   }
   for (let i = 0; i < 11; i++) {
     const { local, remote } = branches(i, random(seed, i))

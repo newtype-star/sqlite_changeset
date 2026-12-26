@@ -140,7 +140,9 @@ test "patchset composition preserves keys and cannot recover missing before valu
       cg_table([cg_row(PatchDelete(keys)), cg_row(Insert(keys))], pk=b"\x01"),
     ]),
   )
-  assert_eq(group.output().tables[0].changes, [cg_row(PatchUpdate(keys))])
+  // SQLite reports SQLITE_CORRUPT when applying a key-only patch UPDATE.
+  assert_eq(group.output(), Batch::new(Patchset, []))
+  assert_eq(group.stats().cancellations, 1)
 }
 
 ///|
@@ -287,14 +289,20 @@ test "numeric equality is only for key lookup, value contraction uses storage an
     Insert([Cell::real(-0.0), Cell::real(7.0), Cell::real(0.0)]),
   )
   group.add_batch(cg_batch([remove, insert]))
-  let changed = cg_row(
-    Update(old=[Integer(0), Integer(7), Cell::real(-0.0)], new=[
-      Cell::real(-0.0),
-      Cell::real(7.0),
-      Cell::real(0.0),
-    ]),
+  // SQLite updates never change the storage class of a key. Preserve an
+  // adjacent physical replacement even though both values index one row.
+  assert_eq(group.output(), cg_batch([a, remove, insert]))
+  assert_eq(group.stats().output_changes, 3)
+  let back = group.output().invert()
+  assert_eq(back.invert(), group.output())
+  assert_eq(
+    back.tables[0].changes[1].op,
+    Delete([Cell::real(-0.0), Cell::real(7.0), Cell::real(0.0)]),
   )
-  assert_eq(group.output(), cg_batch([a, changed]))
+  assert_eq(
+    back.tables[0].changes[2].op,
+    Insert([Integer(0), Integer(7), Cell::real(-0.0)]),
+  )
 }
 
 ///|

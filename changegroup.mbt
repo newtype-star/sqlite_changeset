@@ -24,6 +24,9 @@ priv struct GroupRow {
   current : Bytes
   change : Change
   composed : Bool
+  // A logical UPDATE can require a physical delete + insert. Keep the
+  // original deletion so all unchanged columns are recoverable.
+  replacement : Op?
 }
 
 ///|
@@ -138,18 +141,64 @@ pub fn Changegroup::encode(self : Changegroup) -> Bytes raise SessionError {
 
 ///|
 fn Changegroup::snapshot(self : Changegroup, copy_rows~ : Bool) -> Batch {
-  let tables : Array[Table] = []
+  Batch::new(
+    self.format.unwrap_or(Changeset),
+    self.live_tables().map(t => t.materialize(copy_rows~)),
+  )
+}
+
+///|
+fn Changegroup::live_tables(self : Changegroup) -> Array[GroupTable] {
+  let tables = []
   for _, table in self.tables {
-    if table.rows.is_empty() {
-      continue
+    if !table.rows.is_empty() {
+      tables.push(table)
     }
-    let changes = Array(capacity=table.rows.length())
-    for _, row in table.rows {
-      changes.push(if copy_rows { row.change.copy() } else { row.change })
-    }
-    tables.push({ raw_name: table.raw_name, pk: table.pk, changes, })
   }
-  Batch::new(self.format.unwrap_or(Changeset), tables)
+  tables
+}
+
+///|
+fn GroupTable::materialize(self : GroupTable, copy_rows~ : Bool) -> Table {
+  let changes = Array(capacity=self.rows.length())
+  for _, row in self.rows {
+    append_change(changes, row.change, row.replacement, copy_rows~)
+  }
+  { raw_name: self.raw_name, pk: self.pk, changes, }
+}
+
+///|
+/// A SQLite UPDATE uses keys as locators. If DELETE + INSERT changed
+/// their stored representation, applying a sparse UPDATE would lose it.
+fn append_change(
+  changes : Array[Change],
+  change : Change,
+  replacement : Op?,
+  copy_rows~ : Bool,
+) -> Unit {
+  let indirect = change.indirect
+  match (replacement, change.op) {
+    (Some(Delete(old)), Update(new~, ..)) => {
+      let row = new.copy()
+      fill_undefined(row, old)
+      changes.push({
+        indirect,
+        op: Delete(if copy_rows { old.copy() } else { old }),
+      })
+      changes.push({ indirect, op: Insert(row), })
+    }
+    (Some(PatchDelete(keys)), PatchUpdate(row)) => {
+      changes.push({
+        indirect,
+        op: PatchDelete(if copy_rows { keys.copy() } else { keys }),
+      })
+      changes.push({
+        indirect,
+        op: Insert(if copy_rows { row.copy() } else { row }),
+      })
+    }
+    _ => changes.push(if copy_rows { change.copy() } else { change })
+  }
 }
 
 ///|
@@ -218,6 +267,7 @@ priv struct GroupEdit {
   table : GroupTable
   index : GroupDelta[Bytes, Int32]
   rows : GroupDelta[Int32, GroupRow]
+  mut extra_records : Int32
 }
 
 ///|
@@ -235,6 +285,7 @@ fn GroupEdit::new(previous : GroupTable?, input : Table) -> GroupEdit {
   }
   {
     table,
+    extra_records: 0,
     index: {
       base: table.index,
       pending: if previous is None {
@@ -300,6 +351,7 @@ fn Changegroup::accumulate(
       output_tables -= 1
       output_changes -= previous.rows.length()
     }
+    output_changes += edit.extra_records
     edit.index.commit()
     edit.rows.commit()
     self.tables[name] = edit.table
@@ -362,6 +414,7 @@ fn GroupEdit::add(
     raise conflict(key_column)
   }
   let mut original = key
+  let mut replacement : Op? = None
   let change = match prior {
     None => {
       self.index.put(key, Some(id))
@@ -372,6 +425,33 @@ fn GroupEdit::add(
         raise conflict(columns[0])
       }
       original = row.original
+      if row.replacement is Some(_) {
+        self.extra_records -= 1
+      }
+      replacement = match (row.change.op, incoming.op) {
+        (Delete(old), Insert(new)) =>
+          if columns.any(i => old[i] != new[i]) {
+            Some(row.change.op)
+          } else {
+            None
+          }
+        (PatchDelete(keys), Insert(new)) => {
+          let mut replaced = false
+          for i, col in columns {
+            if keys[i] != new[col] {
+              replaced = true
+              break
+            }
+          }
+          if replaced {
+            Some(row.change.op)
+          } else {
+            None
+          }
+        }
+        (_, Update(..) | PatchUpdate(_)) => row.replacement
+        _ => None
+      }
       match compose_ops(table.pk, row, incoming.op) {
         Err(_) => raise conflict(columns[0])
         Ok(None) => {
@@ -387,6 +467,12 @@ fn GroupEdit::add(
       }
     }
   }
+  if change.op is Update(new~, ..) && !columns.any(i => new[i] != Undefined) {
+    replacement = None
+  }
+  if replacement is Some(_) {
+    self.extra_records += 1
+  }
   if change.op is Delete(_) {
     destination = original
   } else if change.op is Insert(_) {
@@ -400,7 +486,13 @@ fn GroupEdit::add(
   }
   self.rows.put(
     id,
-    Some({ original, current: destination, change, composed: prior is Some(_), }),
+    Some({
+      original,
+      current: destination,
+      change,
+      composed: prior is Some(_),
+      replacement,
+    }),
   )
   false
 }
@@ -410,8 +502,12 @@ fn GroupEdit::add(
 /// A missing result cancels the pair. A malformed sequence is a conflict.
 fn compose_ops(pk : Bytes, first : GroupRow, second : Op) -> Result[Op?, Unit] {
   match (first.change.op, second) {
-    (Insert(a), Update(new=b, ..)) | (Insert(a), PatchUpdate(b)) => {
+    (Insert(a), Update(new=b, ..)) => {
       fill_undefined(b, a)
+      Ok(Some(Insert(b)))
+    }
+    (Insert(a), PatchUpdate(b)) => {
+      patch_overlay(pk, a, b)
       Ok(Some(Insert(b)))
     }
     (Insert(_), Delete(_) | PatchDelete(_)) => Ok(None)
@@ -433,13 +529,31 @@ fn compose_ops(pk : Bytes, first : GroupRow, second : Op) -> Result[Op?, Unit] {
     }
     (Delete(old), Insert(new)) => Ok(sparse_update(pk, old.copy(), new))
     (PatchUpdate(a), PatchUpdate(b)) => {
-      fill_undefined(b, a)
+      patch_overlay(pk, a, b)
       Ok(Some(PatchUpdate(b)))
     }
-    (PatchUpdate(_), PatchDelete(_)) => Ok(Some(second))
+    (PatchUpdate(_), PatchDelete(_)) =>
+      Ok(Some(first.replacement.unwrap_or(second)))
     // SQLite 3.53.4 sessionChangeMerge keeps the entire new record here.
-    (PatchDelete(_), Insert(row)) => Ok(Some(PatchUpdate(row)))
+    (PatchDelete(keys), Insert(row)) =>
+      // A key-only P UPDATE is rejected by sqlite3changeset_apply.
+      if keys == row {
+        Ok(None)
+      } else {
+        Ok(Some(PatchUpdate(row)))
+      }
     _ => Err(())
+  }
+}
+
+///|
+/// P UPDATE supplies locators, never a new primary key. The locator can
+/// match numerically without having the original storage class or zero sign.
+fn patch_overlay(pk : Bytes, first : Array[Cell], last : Array[Cell]) -> Unit {
+  for i, cell in last {
+    if pk[i] != 0 || cell == Undefined {
+      last[i] = first[i]
+    }
   }
 }
 

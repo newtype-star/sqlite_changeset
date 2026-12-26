@@ -174,7 +174,8 @@ export function chain(index, rng) {
     const shard = i % 2 ? '1.25' : '-9223372036854775808'
     const tenant = "'zone'"
     const where = 'k=' + k + (table === 'q' ? ` AND shard=${shard} AND tenant=${tenant}` : '')
-    const add = ([a, b, c]) => insert(table, table === 'q' ? [k, a, tenant, b, shard, c] : [k, a, b, c])
+    const add = ([a, b, c], stored = k) => insert(table, table === 'q'
+      ? [stored, a, tenant, b, shard, c] : [stored, a, b, c])
     const fresh = () => list(3, () => value(rng))
     const initial = fresh()
     let row = start[i][0] === 'I' ? null : initial.slice()
@@ -184,7 +185,10 @@ export function chain(index, rng) {
       const op = start[i][step] ?? (!row ? 'I' : rng(3) === 0 ? 'D' : 'U')
       if (op === 'I') {
         row = i === 4 && step === 1 ? initial.slice() : fresh()
-        sql[step] += add(row)
+        // Half of these delete/insert pairs preserve the value while
+        // changing the storage class of the exactly representable 2^53.
+        const asInteger = i === 4 && step === 1 && index % 2 === 0
+        sql[step] += add(row, asInteger ? '9007199254740992' : k)
       } else if (op === 'D') {
         sql[step] += remove(table, where)
         row = null
@@ -236,6 +240,79 @@ function rejectSequences(api) {
   return invalid
 }
 
+// An UPDATE cannot change the stored representation of an SQLite key.
+// A replacement is one indexed identity but can require two wire records.
+export function replacements() {
+  const schema = 'CREATE TABLE t(k, a, shard, b, PRIMARY KEY(shard, k)) WITHOUT ROWID;'
+  const pairs = [
+    ['1', '1.0'], ['1.0', '1'], ['-0.0', '0.0'], ['0.0', '0'],
+    ['9007199254740992', '9007199254740992.0'], ['-9223372036854775808.0', '-9223372036854775808']
+  ]
+  const entry = k => "INSERT INTO t VALUES(" + k + ",1,x'7f',2);"
+  return pairs.map(([before, after]) => {
+    const setup = schema + entry(before)
+    const result = schema + entry(after)
+    const edits = ['DELETE FROM t', entry(after), 'UPDATE t SET a=7', 'UPDATE t SET b=3',
+      'DELETE FROM t', entry(before)]
+    return database(setup, db => ({
+      setup, schema, result, before: snapshot(db),
+      log: edits.map(sql => ({ ...transaction(db, sql), state: snapshot(db) })),
+      equivalent: capture(result, 'UPDATE t SET a=4'),
+      edit: capture(setup, 'UPDATE t SET a=4'),
+      add: capture(schema, entry(before))
+    }))
+  })
+}
+
+function checkReplacements(api) {
+  const inputs = replacements()
+  let prefixes = 0
+  for (const x of inputs) {
+    const { setup, before, log, result, schema } = x
+    assert.notDeepEqual(before, state(result), 'the two keys must differ in storage')
+    for (const fmt of ['t', 'p']) {
+      const patch = fmt === 'p'
+      const rollback = bytes => patch ? undefined : { before, inverse: api.codec(bytes, false).inverse }
+      const packets = []
+      database(setup, db => {
+        for (const step of log) {
+          packets.push(step[fmt])
+          apply(db, step[fmt])
+          assert.deepEqual(snapshot(db), step.state)
+          const merged = api.group(packets, patch)
+          replay(setup, merged, step.state, rollback(merged))
+          sameBytes(api.group([merged], patch), merged, 'replacement regrouping')
+          prefixes++
+        }
+      })
+      // A patch identifies its row using a numerically equivalent value.
+      // That is not an instruction to rewrite an earlier INSERT's key.
+      const incoming = [x.add[fmt], x.equivalent[fmt]]
+      const expected = state(setup + 'UPDATE t SET a=4')
+      database(schema, db => {
+        for (const packet of incoming) apply(db, packet)
+        assert.deepEqual(snapshot(db), expected)
+      })
+      replay(schema, api.group(incoming, patch), expected)
+      const replacement = api.group(log.slice(0, 2).map(p => p[fmt]), patch)
+      const applied = state(result + 'UPDATE t SET a=4')
+      for (const local of [true, false]) {
+        const args = local ? [replacement, x.edit[fmt]] : [x.edit[fmt], replacement]
+        // P no longer has the old column mask, so prefer the independent edit.
+        const policy = patch ? (local ? 'PreferRemote' : 'PreferLocal') : 'AbortOnConflict'
+        const { bytes } = api.merge(...args, policy, patch)
+        replay(setup, bytes, applied, rollback(bytes))
+      }
+    }
+  }
+  const keyOnly = 'CREATE TABLE t(k PRIMARY KEY);'
+  const insert = 'INSERT INTO t VALUES(1)'
+  const del = capture(keyOnly + insert, 'DELETE FROM t')
+  const add = capture(keyOnly, insert)
+  for (const fmt of ['t', 'p']) assert.equal(api.group([del[fmt], add[fmt]], fmt === 'p').length, 0)
+  return { keys: inputs.length, prefixes, branches: inputs.length * 4, equivalentLocators: inputs.length * 2 }
+}
+
 export function changegroup(api, cases = 2000, seed = 39) {
   const stats = { cases, seed, transactions: 0, byLength: {}, legal: ['IU', 'ID', 'UU', 'UD', 'DI'] }
   for (let i = 0; i < cases; i++) {
@@ -258,6 +335,7 @@ export function changegroup(api, cases = 2000, seed = 39) {
       stats.byLength[pairs.length] = (stats.byLength[pairs.length] ?? 0) + 1
     })
   }
+  stats.replacements = checkReplacements(api)
   stats.rejected = scenario('changegroup', seed, cases, 'matrix', () => rejectSequences(api))
   return stats
 }

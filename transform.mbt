@@ -1,5 +1,6 @@
 ///|
-/// Protocol inversion keeps table and row order. Normalize concatenated
+/// Protocol inversion keeps table and row order except for same-key
+/// replacement runs that change numerical representation. Normalize concatenated
 /// transactions with Changegroup before using an inverse for rollback.
 /// Explicit new keys are swapped, including case-only key changes.
 #as_free_fn
@@ -29,9 +30,62 @@ pub fn Batch::invert(self : Batch) -> Batch raise SessionError {
       }
       { indirect: c.indirect, op, }
     })
+    reverse_replacements(changes, keys)
     { ..t, changes, }
   })
   Batch::new(Changeset, tables)
+}
+
+///|
+/// When the stored key changes from e.g. INTEGER 1 to REAL 1.0, inserting
+/// the old row first would violate uniqueness. Reverse the entire contiguous
+/// run of equal identities, so this is also an involution on repeated rows.
+/// Unrelated rows, ordinary same-representation pairs and UPDATEs stay put.
+fn reverse_replacements(changes : Array[Change], keys : Array[Int32]) -> Unit {
+  let mut start = 0
+  while start + 1 < changes.length() {
+    let first = match changes[start].op {
+      Delete(row) | Insert(row) => row
+      _ => {
+        start += 1
+        continue
+      }
+    }
+    let mut end = start + 1
+    let mut retyped = false
+    while end < changes.length() {
+      let next = match changes[end].op {
+        Delete(row) | Insert(row) => row
+        _ => break
+      }
+      let mut equal = true
+      let mut different = false
+      for col in keys {
+        if first[col].compare_storage(next[col]) != 0 {
+          equal = false
+          break
+        }
+        if first[col] != next[col] {
+          different = true
+        }
+      }
+      if !equal {
+        break
+      }
+      retyped = retyped || different
+      end += 1
+    }
+    if retyped {
+      for i in 0..<((end - start) / 2) {
+        let a = start + i
+        let b = end - 1 - i
+        let tmp = changes[a]
+        changes[a] = changes[b]
+        changes[b] = tmp
+      }
+    }
+    start = end
+  }
 }
 
 ///|

@@ -159,6 +159,8 @@ fn ConflictReport::merge_writes(
   lhs : Array[Cell],
   rhs : Array[Cell],
   patch~ : Bool,
+  left_replaced~ : Bool = false,
+  right_replaced~ : Bool = false,
   policy~ : ConflictPolicy,
 ) -> Array[Cell] {
   let values = lhs.copy()
@@ -166,7 +168,10 @@ fn ConflictReport::merge_writes(
   let mut right = false
   let mut overlap = false
   for i, flag in pk {
-    if patch && flag != 0 {
+    if patch && flag != 0 && !(left_replaced && right_replaced) {
+      if right_replaced {
+        values[i] = rhs[i]
+      }
       continue
     }
     if lhs[i] != Undefined {
@@ -202,11 +207,19 @@ fn ConflictReport::merge_row(
   tables : (Int32, Int32),
   rows : (Int32, Int32),
   pk : Bytes,
-  lhs : Change,
-  rhs : Change,
+  left : GroupRow,
+  right : GroupRow,
   policy~ : ConflictPolicy,
 ) -> Change {
-  if !self.check_baseline(tables, rows, pk, lhs.op, rhs.op) {
+  let lhs = left.change
+  let rhs = right.change
+  if !self.check_baseline(
+      tables,
+      rows,
+      pk,
+      left.replacement.unwrap_or(lhs.op),
+      right.replacement.unwrap_or(rhs.op),
+    ) {
     return lhs
   }
   let indirect = lhs.indirect && rhs.indirect
@@ -233,7 +246,17 @@ fn ConflictReport::merge_row(
       return { indirect, op: Update(old~, new~), }
     }
     (PatchUpdate(x), PatchUpdate(y)) => {
-      let new = self.merge_writes(tables, rows, pk, x, y, patch=true, policy~)
+      let new = self.merge_writes(
+        tables,
+        rows,
+        pk,
+        x,
+        y,
+        patch=true,
+        left_replaced=left.replacement is Some(_),
+        right_replaced=right.replacement is Some(_),
+        policy~,
+      )
       return { indirect, op: PatchUpdate(new), }
     }
     (Insert(_), Update(..)) | (Insert(_), PatchUpdate(_)) => InsertUpdate
@@ -254,10 +277,16 @@ fn ConflictReport::merge_row(
 }
 
 ///|
+priv struct BranchEntry {
+  position : Int32
+  row : GroupRow
+}
+
+///|
 priv enum BranchRows {
-  LocalOnly(Int32)
-  RemoteOnly(Int32)
-  BothBranches(Int32, Int32)
+  LocalOnly(BranchEntry)
+  RemoteOnly(BranchEntry)
+  BothBranches(BranchEntry, BranchEntry)
 }
 
 ///|
@@ -286,7 +315,7 @@ fn ConflictReport::check_target(
           (LocalOnly(l) | BothBranches(l, _), RemoteOnly(r) | BothBranches(_, r)
           )
           | (RemoteOnly(r), LocalOnly(l) | BothBranches(l, _))
-          | (BothBranches(_, r), LocalOnly(l)) => Some((l, r))
+          | (BothBranches(_, r), LocalOnly(l)) => Some((l.position, r.position))
           _ => None
         }
         self.note(BaselineMismatch, tables, rows?, column=col)
@@ -304,8 +333,8 @@ fn ConflictReport::check_target(
 fn ConflictReport::merge_table(
   self : ConflictReport,
   tables : (Int32, Int32),
-  lhs : Table,
-  rhs : Table,
+  lhs : GroupTable,
+  rhs : GroupTable,
   policy~ : ConflictPolicy,
 ) -> Table {
   if lhs.pk != rhs.pk {
@@ -316,44 +345,52 @@ fn ConflictReport::merge_table(
       col += 1
     }
     self.note(SchemaMismatch, tables, column=col)
-    return lhs
+    return lhs.materialize(copy_rows=false)
   }
-  let columns = lhs.pk_columns()
+  let table : Table = { raw_name: lhs.raw_name, pk: lhs.pk, changes: [], }
   let owners : Map[Bytes, BranchRows] = Map([])
   let order = []
-  for i, change in lhs.changes {
-    let key = row_key(lhs, change, columns~)
-    owners[key] = LocalOnly(i)
-    order.push(key)
+  let mut position = 0
+  for _, row in lhs.rows {
+    owners[row.original] = LocalOnly({ position, row, })
+    order.push(row.original)
+    position += if row.replacement is Some(_) { 2 } else { 1 }
   }
-  for j, change in rhs.changes {
-    let key = row_key(rhs, change, columns~)
-    if owners.get(key) is Some(LocalOnly(i)) {
-      owners[key] = BothBranches(i, j)
+  position = 0
+  for _, row in rhs.rows {
+    let entry = { position, row, }
+    if owners.get(row.original) is Some(LocalOnly(first)) {
+      owners[row.original] = BothBranches(first, entry)
     } else {
-      owners[key] = RemoteOnly(j)
-      order.push(key)
+      owners[row.original] = RemoteOnly(entry)
+      order.push(row.original)
     }
+    position += if row.replacement is Some(_) { 2 } else { 1 }
   }
-  let changes = []
   for key in order {
-    let change = match owners.at(key) {
-      BothBranches(i, j) =>
-        self.merge_row(
+    let (change, original) = match owners.at(key) {
+      BothBranches(a, b) => {
+        let result = self.merge_row(
           tables,
-          (i, j),
+          (a.position, b.position),
           lhs.pk,
-          lhs.changes[i],
-          rhs.changes[j],
+          a.row,
+          b.row,
           policy~,
         )
-      LocalOnly(i) => lhs.changes[i]
-      RemoteOnly(j) => rhs.changes[j]
+        let deletion = match a.row.replacement {
+          Some(_) as old => old
+          None => b.row.replacement
+        }
+        (result, deletion)
+      }
+      LocalOnly(entry) | RemoteOnly(entry) =>
+        (entry.row.change, entry.row.replacement)
     }
-    self.check_target(tables, owners, key, lhs, change, columns~)
-    changes.push(change)
+    self.check_target(tables, owners, key, table, change, columns=lhs.columns)
+    append_change(table.changes, change, original, copy_rows=false)
   }
-  { ..lhs, changes, }
+  table
 }
 
 ///|
@@ -372,24 +409,24 @@ fn compare_branches(
   left_group.add_batch(lhs)
   let right_group = Changegroup::new(limits=left_group.remaining())
   right_group.add_batch(rhs)
-  let left = left_group.output()
-  let right = right_group.output()
+  let left = left_group.live_tables()
+  let right = right_group.live_tables()
   let report : ConflictReport = { conflicts: [], resolved: [], }
   let unseen : Map[Bytes, Int32] = Map([])
-  for j, table in right.tables {
+  for j, table in right {
     unseen[fold_name(table.raw_name)] = j
   }
   let tables = []
-  for i, table in left.tables {
+  for i, table in left {
     if unseen.remove_and_get(fold_name(table.raw_name)) is Some(j) {
-      tables.push(report.merge_table((i, j), table, right.tables[j], policy~))
+      tables.push(report.merge_table((i, j), table, right[j], policy~))
     } else {
-      tables.push(table)
+      tables.push(table.materialize(copy_rows=false))
     }
   }
-  for table in right.tables {
+  for table in right {
     if unseen.contains(fold_name(table.raw_name)) {
-      tables.push(table)
+      tables.push(table.materialize(copy_rows=false))
     }
   }
   { batch: Batch::new(lhs.format, tables), report, }
