@@ -1,0 +1,156 @@
+name: Verify SQLite changesets
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wasm, wasm-gc, js, native]
+    env:
+      TARGET: ${{ matrix.target }}
+      MOON_CC: gcc
+      MOONBIT_NEW_NATIVE: "0"
+      CC: gcc
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+
+      - name: Verify Node and SQLite Session support
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { DatabaseSync } from 'node:sqlite';
+          const db = new DatabaseSync(':memory:');
+          assert.equal(process.version, 'v24.22.1');
+          const { version } = db.prepare('SELECT sqlite_version() AS version').get();
+          assert.equal(version, '3.53.4');
+          for (const flag of ['ENABLE_SESSION', 'ENABLE_PREUPDATE_HOOK']) {
+            assert.equal(db.prepare('SELECT sqlite_compileoption_used(?) AS ok').get(flag).ok, 1);
+            console.log(process.version, version, flag);
+          }
+          db.close();
+          JS
+
+      - name: Install checksum-pinned MoonBit RC3 and core
+        working-directory: ${{ runner.temp }}
+        run: |
+          # Same archive layout and bundling as https://cli.moonbitlang.com/install/unix.sh
+          host=https://cli.moonbitlang.com
+          version=1.0.0-rc3%2B59b6157b9
+          curl -fsSL --retry 3 "$host/binaries/$version/moonbit-linux-x86_64.tar.gz" -o sdk.tar.gz
+          curl -fsSL --retry 3 "$host/cores/core-$version.tar.gz" -o core.tar.gz
+          sha256sum --check <<'SHA256'
+          578dae6dfa7abb5d2a3e7c5072457daeacfeb0ae025623a987a576d43cc10e74  sdk.tar.gz
+          29b5deb23d0deee17dfac59f71a68e74df41d5c6fc3a94a8029a50404c88c5e8  core.tar.gz
+          SHA256
+          sdk="$RUNNER_TEMP/moonbit"
+          mkdir "$sdk"
+          tar -xzf sdk.tar.gz -C "$sdk"
+          tar -xzf core.tar.gz -C "$sdk/lib"
+          ln -sfn moon "$sdk/bin/moonx"
+          chmod +x "$sdk/bin/"* "$sdk/bin/internal/tcc"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+          export PATH="$sdk/bin:$PATH"
+          moon version --all | tee versions.txt
+          grep -Eq '^moon 0\.1\.20261218 ' versions.txt
+          grep -Eq '^moonc v1\.0\.0-rc3\+59b6157b9 ' versions.txt
+          gcc --version
+          moon -C "$sdk/lib/core" bundle --warn-list -a --all --frozen
+          moon -C "$sdk/lib/core" bundle --warn-list -a --target wasm-gc --frozen
+
+      - name: Check formatting, generated interfaces and both README files
+        run: |
+          moon fmt --check
+          moon info --frozen
+          for sub in harness/runner examples/inspector; do
+            (cd "$sub" && moon fmt --check && moon info --target js --frozen)
+          done
+          test ! -L README.md
+          test ! -L README.mbt.md
+          cmp README.md README.mbt.md
+          git diff --exit-code
+          git status --short
+          test -z "$(git status --porcelain)"
+
+      - name: Check, build, test and run the demo
+        run: |
+          moon check --target "$TARGET" --release --deny-warn --frozen
+          moon build --target "$TARGET" --release --deny-warn --frozen
+          moon test --target "$TARGET" --release --deny-warn --frozen
+          moon run cmd/demo --target "$TARGET" --release --deny-warn --frozen
+
+      - name: Generate docs and measure coverage
+        if: matrix.target == 'wasm'
+        run: |
+          moon test README.mbt.md --target wasm --frozen --deny-warn | tee "$RUNNER_TEMP/examples.txt"
+          grep -F 'Total tests: 3, passed: 3, failed: 0' "$RUNNER_TEMP/examples.txt"
+          moon doc --frozen
+          moon coverage clean
+          moon test --target wasm --enable-coverage --frozen
+          moon coverage analyze
+          node harness/coverage_gate.mjs
+
+      - name: Benchmark representative operations
+        if: matrix.target == 'wasm'
+        run: |
+          moon bench codec_bench_test.mbt -i 0-3 --target wasm --release --frozen --deny-warn | tee "$RUNNER_TEMP/bench.txt"
+          grep -F 'Total tests: 3, passed: 3, failed: 0' "$RUNNER_TEMP/bench.txt"
+
+      - name: Build and smoke-test the offline inspector
+        if: matrix.target == 'js'
+        run: node examples/inspector/build.mjs
+
+      - name: Compare with SQLite and exercise the failure reducer
+        if: matrix.target == 'js'
+        run: |
+          for suite in diff changegroup stream conflict fuzz shrink; do
+            node harness/oracle.mjs "$suite"
+          done
+          node --expose-gc harness/mem_bench.mjs --rows 20000 --rounds 3
+
+      - name: Detect mutations in isolated copies
+        if: matrix.target == 'wasm-gc'
+        run: node harness/run_mutations.mjs
+
+      - name: Test the packaged library in a new consumer on all four targets
+        if: matrix.target == 'wasm-gc'
+        run: node harness/package_check.mjs --native
+
+      - name: Compare JS, Wasm, Wasm GC and native results
+        if: matrix.target == 'native'
+        run: node harness/oracle.mjs cross --native
+
+      - name: Compare with native SQLite Session APIs
+        if: matrix.target == 'native'
+        run: |
+          (
+            cd "$RUNNER_TEMP"
+            curl -fsSL --retry 3 https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip -o sqlite.zip
+            echo '1e71ddf93849c6a6ecf58b827c0692073d2dd7ee40196158068f7b29f422e87d  sqlite.zip' | sha256sum --check
+            unzip -q sqlite.zip 'sqlite-amalgamation-3530400/sqlite3.[ch]'
+          )
+          node harness/native_ref.mjs "$RUNNER_TEMP/sqlite-amalgamation-3530400"
+
+      - name: Verify the checkout stayed clean
+        run: |
+          git diff --exit-code
+          git status --short
+          test -z "$(git status --porcelain)"
