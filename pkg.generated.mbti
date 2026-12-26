@@ -10,6 +10,8 @@ pub fn decode(BytesView, format? : Format, mode? : DecodeMode, limits? : Limits)
 
 pub fn detect_format(BytesView) -> Format?
 
+pub fn summarize(BytesView, format? : Format, mode? : DecodeMode, limits? : Limits) -> Summary raise SessionError
+
 pub fn visit(BytesView, (StreamEvent) -> Bool, format? : Format, mode? : DecodeMode, limits? : Limits) -> Bool raise SessionError
 
 // Errors
@@ -41,6 +43,7 @@ pub fn Batch::filter_tables(Self, (Table) -> Bool) -> Self
 pub fn Batch::invert(Self) -> Self raise SessionError
 pub fn Batch::lint(Self) -> Array[LintWarning]
 pub fn Batch::new(Format, Array[Table]) -> Self
+pub fn Batch::summarize(Self) -> Summary raise SessionError
 #as_free_fn
 pub fn Batch::to_patchset(Self) -> Self raise SessionError
 pub impl Eq for Batch
@@ -190,6 +193,24 @@ pub(all) enum StreamEvent {
 pub impl Show for StreamEvent
 
 #derive(Eq, @debug.Debug)
+pub struct Summary {
+  format : Format
+  table_groups : Int32
+  tables : Array[TableSummary]
+  has_duplicate_table_groups : Bool
+  changes : Int32
+  inserts : Int32
+  deletes : Int32
+  updates : Int32
+  indirect : Int32
+  cells : Int32
+  wire_bytes : Int32
+  patch_bytes : Int32
+  dropped_old_values : Int32
+}
+pub impl Show for Summary
+
+#derive(Eq, @debug.Debug)
 pub(all) struct Table {
   raw_name : Bytes
   pk : Bytes
@@ -205,6 +226,24 @@ pub fn Table::new(String, column_count~ : Int32, pk_columns~ : Array[Int32], cha
 pub fn Table::pk_columns(Self) -> Array[Int32]
 pub fn Table::pk_order(Self) -> Array[Int32]
 pub impl Show for Table
+
+#derive(Eq, @debug.Debug)
+pub struct TableSummary {
+  raw_name : Bytes
+  pk : Bytes
+  column_count : Int32
+  pk_columns : Array[Int32]
+  changes : Int32
+  inserts : Int32
+  deletes : Int32
+  updates : Int32
+  indirect : Int32
+  cells : Int32
+  wire_bytes : Int32
+  patch_bytes : Int32
+  dropped_old_values : Int32
+}
+pub impl Show for TableSummary
 
 // Type aliases
 
