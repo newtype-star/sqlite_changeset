@@ -39,12 +39,13 @@ priv struct GroupTable {
   columns : Array[Int32]
   index : Map[Bytes, Int32]
   rows : Map[Int32, GroupRow]
-  logical : RowTree[ReadOnlyArray[Cell]]
+  logical : RowTree[GroupLocator]
 }
 
 ///|
 /// Accumulates consecutive transactions in one format. Table names use
-/// ASCII case folding. Text and blob keys use byte equality.
+/// ASCII case folding. Text keys use byte equality unless with_schema
+/// supplies another collation.
 #derive(Eq, @debug.Debug)
 struct Changegroup {
   limits : Limits
@@ -289,14 +290,21 @@ fn[K : Hash + Eq, V] GroupDelta::commit(self : GroupDelta[K, V]) -> Unit {
 ///|
 priv struct GroupEdit {
   table : GroupTable
+  schema : ImageSchema?
+  first_group : Int32
   index : GroupDelta[Bytes, Int32]
   rows : GroupDelta[Int32, GroupRow]
-  mut logical : RowTree[ReadOnlyArray[Cell]]
+  mut logical : RowTree[GroupLocator]
   mut extra_records : Int32
 }
 
 ///|
-fn GroupEdit::new(previous : GroupTable?, input : Table) -> GroupEdit {
+fn GroupEdit::new(
+  previous : GroupTable?,
+  input : Table,
+  schema : ImageSchema?,
+  first_group : Int32,
+) -> GroupEdit {
   let table = match previous {
     Some(t) => t
     None =>
@@ -311,6 +319,8 @@ fn GroupEdit::new(previous : GroupTable?, input : Table) -> GroupEdit {
   }
   {
     table,
+    schema,
+    first_group,
     logical: table.logical,
     extra_records: 0,
     index: {
@@ -364,7 +374,7 @@ fn Changegroup::accumulate(
       }
     }
     let edit = edits.get_or_init(name, () => {
-      GroupEdit::new(self.tables.get(name), input)
+      GroupEdit::new(self.tables.get(name), input, schema, table_index)
     })
     if first_pk_mismatch(input.pk, edit.table.pk) is Some(col) {
       raise session_error(SchemaMismatch, table_index~, column_index=col)
@@ -391,9 +401,13 @@ fn Changegroup::accumulate(
       }
       ordinal += 1
     }
-    if schema is Some(s) {
-      s.check_order(edit.logical, table_index, compact=true) catch {
-        e => raise s.group_error(e, table_index, None)
+  }
+  // Repeated groups may address just one table. Audit each final root
+  // exactly once, while every staged edit can still be discarded.
+  for _, edit in edits {
+    if edit.schema is Some(s) {
+      s.audit(edit.logical, edit.first_group, item => item.key, compact=true) catch {
+        e => raise s.group_error(e, edit.first_group, None)
       }
     }
   }
@@ -484,7 +498,9 @@ fn GroupEdit::add(
             None
           }
         (PatchDelete(keys), Insert(new)) => {
-          let mut replaced = false
+          // A compact P locator does not certify the spelling, type or
+          // zero sign of the row it removed, even when it equals new[col].
+          let mut replaced = self.schema is Some(s) && s.may_alias(keys)
           for i, col in columns {
             if keys[i] != new[col] {
               replaced = true
@@ -500,7 +516,7 @@ fn GroupEdit::add(
         (_, Update(..) | PatchUpdate(_)) => row.replacement
         _ => None
       }
-      match compose_ops(table.pk, row, incoming.op) {
+      match compose_ops(table.pk, row, incoming.op, replacement is Some(_)) {
         Err(_) => raise conflict(columns[0])
         Ok(None) => {
           self.index.put(key, None)
@@ -545,7 +561,12 @@ fn GroupEdit::add(
 ///|
 /// The second record belongs to this add and provides scratch arrays.
 /// A missing result cancels the pair. A malformed sequence is a conflict.
-fn compose_ops(pk : Bytes, first : GroupRow, second : Op) -> Result[Op?, Unit] {
+fn compose_ops(
+  pk : Bytes,
+  first : GroupRow,
+  second : Op,
+  keep_pair : Bool,
+) -> Result[Op?, Unit] {
   match (first.change.op, second) {
     (Insert(a), Update(new=b, ..)) => {
       fill_undefined(b, a)
@@ -582,7 +603,7 @@ fn compose_ops(pk : Bytes, first : GroupRow, second : Op) -> Result[Op?, Unit] {
     // SQLite 3.53.4 sessionChangeMerge keeps the entire new record here.
     (PatchDelete(keys), Insert(row)) =>
       // A key-only P UPDATE is rejected by sqlite3changeset_apply.
-      if keys == row {
+      if keys == row && !keep_pair {
         Ok(None)
       } else {
         Ok(Some(PatchUpdate(row)))

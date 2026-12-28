@@ -153,6 +153,16 @@ fn ImageSchema::check_value(
   if value.is_nan() {
     raise UnsupportedNumber(table_index=ti, change_index=ri, column_index=col)
   }
+  self.check_reflexive(value, ti, col)
+}
+
+///|
+fn ImageSchema::check_reflexive(
+  self : ImageSchema,
+  value : Cell,
+  ti : Int32,
+  col : Int32,
+) -> Unit raise ReplayError {
   if value is Text(x) &&
     self.rules[col] is Custom(_, _) &&
     self.rules[col].compare(x, x) != 0 {

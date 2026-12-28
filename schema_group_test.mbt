@@ -164,3 +164,87 @@ test "schema group checks custom key order and does not commit a broken index" {
   assert_eq(cg_reject(cyclic, attempt).code(), InvalidKey)
   assert_eq(cyclic.output().tables, [])
 }
+
+///|
+/// SQLite 3.53.4, three separate sessions on t(k PRIMARY KEY, v):
+/// SET k=+0.0,v='B' on (-0.0,'A'), DELETE, INSERT (+0.0,'C').
+/// Applying the first P changes only v. Both later locators say +0.0.
+test "a patch delete locator cannot certify the original zero sign" {
+  let h = cg_table([], pk=b"\x01\x00")
+  let base = Snapshot::new([
+    TableImage::new(h, rows=[[Cell::real(-0.0), Text(b"A")]]),
+  ])
+  let g = @sqlite_changeset.Changegroup::with_schema(base)
+  let mut seq = base
+  for
+    p in [
+      b"\x50\x02\x01\x00\x74\x00\x17\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x03\x01\x42",
+      b"\x50\x02\x01\x00\x74\x00\x09\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00", b"\x50\x02\x01\x00\x74\x00\x12\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x03\x01\x43",
+    ] {
+    g.add_bytes(p)
+    seq = seq.apply(@sqlite_changeset.decode(p)).snapshot
+  }
+  assert_eq(seq.tables()[0].rows, [[Cell::real(0.0), Text(b"C")]])
+  assert_eq(g.stats().output_changes, 2)
+  assert_eq(base.apply(g.output()).snapshot, seq)
+}
+
+///|
+test "all-key patch pairs preserve collated aliases and cancel unambiguous rowids" {
+  let h = cg_table([], pk=b"\x02\x01")
+  let original = [Cell::Text(b"ABC"), Text(b"tag ")]
+  let locator = [Cell::Text(b"abc"), Text(b"tag")]
+  let base = Snapshot::new([
+    TableImage::new(h, rows=[original], collations=[
+      (0, Collation::nocase()),
+      (1, Collation::rtrim()),
+    ]),
+  ])
+  let g = @sqlite_changeset.Changegroup::with_schema(base)
+  let pair = Batch::new(Patchset, [
+    { ..h, changes: [cg_row(PatchDelete(locator)), cg_row(Insert(locator))], },
+  ])
+  g.add_batch(pair)
+  assert_eq(g.output(), pair)
+  assert_eq(base.apply(g.output()).snapshot.tables()[0].rows, [locator])
+  let rowid = cg_table([], pk=b"\x01")
+  let ints = Snapshot::new([
+    TableImage::new(rowid, rows=[[Integer(1)]], integer_pk=true),
+  ])
+  let identity = @sqlite_changeset.Changegroup::with_schema(ints)
+  identity.add_batch(
+    Batch::new(Patchset, [
+      {
+        ..rowid,
+        changes: [
+          cg_row(PatchDelete([Integer(1)])),
+          cg_row(Insert([Integer(1)])),
+        ],
+      },
+    ]),
+  )
+  assert_eq(identity.stats().cancellations, 1)
+  assert_eq(identity.output(), Batch::new(Patchset, []))
+}
+
+///|
+test "repeated groups audit a custom index once per transaction" {
+  let mut comparisons = 0
+  let custom = Collation::custom((a, b) => {
+    comparisons += 1
+    a.lexical_compare(b)
+  })
+  let h = cg_table([], pk=b"\x01")
+  let b = Snapshot::new([TableImage::new(h, collations=[(0, custom)])])
+  let g = @sqlite_changeset.Changegroup::with_schema(b)
+  let n = 512
+  let groups = Array::makei(n, i => {
+    let value = @utf8.encode(i.to_string())
+    { ..h, changes: [cg_row(Insert([Text(value)]))], }
+  })
+  g.add_batch(Batch::new(Changeset, groups))
+  assert_eq(g.stats().output_changes, n)
+  // A deliberately loose bound distinguishes one traversal plus balanced
+  // insertions from a full scan of every growing prefix.
+  assert_true(comparisons < n * 200)
+}

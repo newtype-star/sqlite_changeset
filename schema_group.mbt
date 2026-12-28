@@ -3,6 +3,8 @@
 /// collations and constraints. No snapshot rows are retained. The group
 /// checks supplied values, not actual row existence or old-value history.
 /// Normalize explicit new-key updates with Snapshot::diff first.
+/// In P, a collated TEXT or untyped numeric locator cannot prove the
+/// original key's representation. Retain a subsequent insert in full.
 pub fn Changegroup::with_schema(
   snapshot : Snapshot,
   limits~ : Limits = Limits::default(),
@@ -96,8 +98,34 @@ fn ImageSchema::group_key(
 }
 
 ///|
-/// Intern one stable locator per equivalence class. The ordered index never
-/// supplies a stored value for the result: composition uses the actual rows.
+/// A rowid is always an integer here. A BINARY text or a blob has exactly
+/// one representation per key. For the other cases retain the replacement
+/// conservatively, without retaining or querying the snapshot's rows.
+fn ImageSchema::may_alias(self : ImageSchema, keys : Array[Cell]) -> Bool {
+  if !self.integer_pk {
+    for i, key in keys {
+      if key is Integer(_) ||
+        key is RealBits(_) ||
+        (key is Text(_) && self.rules[self.columns[i]] != Binary) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Use a fixed-width token for the legacy composition index and keep the
+/// latest equivalent key for searches. A long RTRIM spelling need not be
+/// re-encoded and hashed for every subsequent one-byte locator.
+#derive(Eq)
+priv struct GroupLocator {
+  key : ReadOnlyArray[Cell]
+  token : Bytes
+}
+
+///|
+/// The ordered index never supplies a stored value for the result.
 /// A cancellation releases both indexes, and failed adds publish neither.
 fn GroupEdit::add_scoped(
   self : GroupEdit,
@@ -114,7 +142,7 @@ fn GroupEdit::add_scoped(
     stored => {
       schema.compare_key(
         key[:],
-        stored[:],
+        stored.key[:],
         ti,
         compact=true,
         other_compact=true,
@@ -123,16 +151,19 @@ fn GroupEdit::add_scoped(
       }
     },
     prior => {
-      let locator = prior.unwrap_or(key)
-      let out = @buffer.Buffer(capacity=9)
-      for cell in locator {
-        append_key_cell(out, cell)
+      let token = match prior {
+        Some(item) => item.token
+        None => {
+          let out = @buffer.Buffer(capacity=4)
+          out.write_int_be(ordinal)
+          out.to_bytes()
+        }
       }
-      cancelled = self.add(table, incoming, ordinal, ti, ri, out.to_bytes())
+      cancelled = self.add(table, incoming, ordinal, ti, ri, token)
       if cancelled {
         None
       } else {
-        Some(locator)
+        Some({ key, token, })
       }
     },
   )

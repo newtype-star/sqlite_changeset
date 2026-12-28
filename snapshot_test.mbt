@@ -241,3 +241,26 @@ test "image quotas charge empty headers and exact all-insert images across table
   assert_eq(e.code(), LimitExceeded(TotalBytes, size, size + 1))
   assert_eq(s, Snapshot::new(images))
 }
+
+///|
+test "commit and shared-root diff recheck even a single custom key" {
+  let mut invalid = false
+  let dynamic = Collation::custom((a, b) => {
+    if invalid {
+      1
+    } else {
+      a.lexical_compare(b)
+    }
+  })
+  let h = cg_table([], pk=b"\x01\x02")
+  let s = Snapshot::new([
+    TableImage::new(h, rows=[[Text(b"p"), Text(b"x")]], collations=[
+      (0, Collation::custom((a, b) => a.lexical_compare(b))),
+      (1, dynamic),
+    ]),
+  ])
+  invalid = true
+  let err = replay_error(() => s.diff(s))
+  assert_eq(err, InvalidCollation(table_index=0, column_index=1))
+  assert_eq(replay_error(() => s.apply(Batch::new(Changeset, []))), err)
+}

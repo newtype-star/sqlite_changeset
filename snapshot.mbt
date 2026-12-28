@@ -133,33 +133,63 @@ fn ImageSchema::sorted_rows(
 }
 
 ///|
-/// A comparison contract cannot be proved for arbitrary callbacks. Audit
-/// all adjacent keys, and also the ends of consecutive triples: a three-key
-/// cycle can otherwise pass every adjacent comparison. Check subtree bounds
-/// so that rotating a node cannot silently invalidate its search path.
 fn ImageSchema::check_order(
   self : ImageSchema,
   tree : RowTree[ReadOnlyArray[Cell]],
   ti : Int32,
-  compact~ : Bool = false,
+) -> Unit raise ReplayError {
+  self.audit(tree, ti, row => row, compact=false)
+}
+
+///|
+/// A comparison contract cannot be proved for arbitrary callbacks. Audit
+/// all adjacent keys, and also the ends of consecutive triples: a three-key
+/// cycle can otherwise pass every adjacent comparison. Check subtree bounds
+/// so that rotating a node cannot silently invalidate its search path.
+fn[T] ImageSchema::audit(
+  self : ImageSchema,
+  tree : RowTree[T],
+  ti : Int32,
+  project : (T) -> ReadOnlyArray[Cell],
+  compact~ : Bool,
 ) -> Unit raise ReplayError {
   guard self.custom_key is Some(col) else { return }
   fn before(
     a : ReadOnlyArray[Cell],
     b : ReadOnlyArray[Cell],
   ) -> Unit raise ReplayError {
-    if self.compare_key(a[:], b[:], ti, compact~, other_compact=compact) >= 0 {
-      raise InvalidCollation(table_index=ti, column_index=col)
+    let mut suspect = col
+    for i, c in self.order {
+      let index = if compact { self.compact[i] } else { c }
+      let d = self.compare_cell(a[index], b[index], ti, c)
+      if d < 0 {
+        return
+      }
+      if self.rules[c] is Custom(_, _) && a[index] != b[index] {
+        suspect = c
+      }
+      if d > 0 {
+        break
+      }
     }
+    raise InvalidCollation(table_index=ti, column_index=suspect)
   }
   let mut prev : ReadOnlyArray[Cell]? = None
   let mut older : ReadOnlyArray[Cell]? = None
   fn visit(
-    node : RowTree[ReadOnlyArray[Cell]],
+    node : RowTree[T],
     lo : ReadOnlyArray[Cell]?,
     hi : ReadOnlyArray[Cell]?,
   ) -> Unit raise ReplayError {
-    if node is Node(row, _, left, right) {
+    if node is Node(item, _, left, right) {
+      let row = project(item)
+      // Even the only key in a tree, or a component following a distinct
+      // prefix, must remain reflexive when the snapshot is used again.
+      for i, c in self.columns {
+        if self.rules[c] is Custom(_, _) {
+          self.check_reflexive(row[if compact { i } else { c }], ti, c)
+        }
+      }
       if lo is Some(a) {
         before(a, row)
       }
