@@ -50,6 +50,7 @@ test "diff checks exact schema but only the requested output budget" {
   let row : Array[Cell] = [Integer(1), Blob(b"large"), Null]
   let small = Snapshot::new([TableImage::new(h)], max_rows=0)
   let full = Snapshot::new([TableImage::new(h, rows=[row])])
+  assert_not_eq(small, full)
   assert_eq(small.diff(full), branch_log(Insert(row)))
   assert_eq(
     replay_error(() => small.apply(branch_log(Insert(row)))),

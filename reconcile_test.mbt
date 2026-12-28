@@ -169,6 +169,14 @@ test "composite representations are one choice, independent of declaration order
   assert_eq(one.report.resolved.map(e => (e.kind, e.column_index)), [
     (DisjointUpdateAutoMerged, None),
   ])
+  let swapped = b.reconcile(b.diff(table(2, b"a", b"b")), l, decide=(_, _) => {
+    KeepBase
+  })
+  assert_eq(swapped.preview, one.preview)
+  assert_eq(swapped.from_base, one.from_base)
+  assert_eq(swapped.report.resolved.map(e => (e.kind, e.column_index)), [
+    (DisjointUpdateAutoMerged, None),
+  ])
   let same = b.reconcile(r, r)
   assert_eq(same.report.resolved.map(e => (e.kind, e.column_index)), [
     (ConvergentUpdateColumn, Some(0)),
@@ -249,6 +257,8 @@ test "joint input and net budgets are separate, structural errors name their bra
   let malformed = branch_log(PatchDelete([]), format=Patchset)
   let bad = replay_error(() => b.reconcile(empty, malformed))
   assert_true(bad is OnBranch(remote=true, cause=Invalid(_)))
+  let bad_left = replay_error(() => b.reconcile(malformed, empty))
+  assert_true(bad_left is OnBranch(remote=false, cause=Invalid(_)))
   let mismatch = replay_error(() => {
     b.reconcile(empty, Batch::new(Changeset, []))
   })
