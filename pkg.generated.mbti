@@ -20,6 +20,23 @@ pub fn visit(BytesView, (StreamEvent) -> Bool, format? : Format, mode? : DecodeM
 
 // Errors
 #derive(Eq, @debug.Debug)
+pub(all) suberror ReplayError {
+  Invalid(SessionError)
+  InvalidRowLimit(Int32)
+  RowLimit(limit~ : Int32, observed~ : Int32)
+  DuplicateKey(table_index~ : Int32, change_index~ : Int32)
+  InvalidCollation(table_index~ : Int32, column_index~ : Int32)
+  UnsupportedNumber(table_index~ : Int32, change_index~ : Int32, column_index~ : Int32)
+  KeyOnlyUpdate(format~ : Format, table_index~ : Int32, change_index~ : Int32)
+  Aborted(kind~ : ApplyKind, table_index~ : Int32, change_index~ : Int32, column_index~ : Int32?)
+  InvalidAction(kind~ : ApplyKind, table_index~ : Int32, change_index~ : Int32)
+  CallbackFailed(table_index~ : Int32, change_index~ : Int32?, column_index~ : Int32?)
+  OldMismatch(table_index~ : Int32, change_index~ : Int32, column_index~ : Int32)
+  OnBranch(remote~ : Bool, cause~ : ReplayError)
+}
+pub impl Show for ReplayError
+
+#derive(Eq, @debug.Debug)
 pub(all) suberror SessionError {
   SessionError(code~ : ErrorCode, offset~ : Int32?, table_index~ : Int32?, change_index~ : Int32?, column_index~ : Int32?, stream_offset~ : Int64?)
 }
@@ -32,6 +49,47 @@ pub fn SessionError::table_index(Self) -> Int32?
 pub impl Show for SessionError
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum ApplyAction {
+  Omit
+  Replace
+  Abort
+}
+pub impl Show for ApplyAction
+
+#derive(Eq, @debug.Debug)
+pub struct ApplyConflict {
+  kind : ApplyKind
+  table_index : Int32
+  change_index : Int32
+  column_index : Int32?
+  incoming : Change
+  current : Array[Cell]?
+}
+pub impl Show for ApplyConflict
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ApplyKind {
+  Data
+  NotFound
+  KeyConflict
+  Constraint
+}
+pub impl Show for ApplyKind
+
+#derive(Eq, @debug.Debug)
+pub struct ApplyResult {
+  snapshot : Snapshot
+  inserts : Int32
+  updates : Int32
+  deletes : Int32
+  omitted : Int32
+  filtered : Int32
+  replaced : Int32
+  conflicts : Int32
+}
+pub impl Show for ApplyResult
+
 #derive(@debug.Debug)
 pub struct Batch {
   format : Format
@@ -265,6 +323,15 @@ pub(all) enum Op {
 }
 pub impl Show for Op
 
+type Snapshot
+#as_free_fn
+pub fn Snapshot::apply(Self, Batch, filter? : (Bytes) -> Bool raise, on_conflict? : (ApplyConflict) -> ApplyAction raise, limits? : Limits) -> ApplyResult raise ReplayError
+pub fn Snapshot::new(Array[TableImage], limits? : Limits, max_rows? : Int32) -> Self raise ReplayError
+pub fn Snapshot::tables(Self) -> Array[TableImage]
+pub impl Eq for Snapshot
+pub impl Show for Snapshot
+pub impl @debug.Debug for Snapshot
+
 #derive(Eq, @debug.Debug)
 type StreamDecoder
 pub fn StreamDecoder::finish(Self) -> Array[StreamEvent] raise SessionError
@@ -314,6 +381,17 @@ pub fn Table::new(String, column_count~ : Int32, pk_order~ : Array[Int32], chang
 pub fn Table::pk_columns(Self) -> Array[Int32]
 pub fn Table::pk_order(Self) -> Array[Int32]
 pub impl Show for Table
+
+#derive(Eq, @debug.Debug)
+pub struct TableImage {
+  header : Table
+  rows : Array[Array[Cell]]
+  collations : Array[(Int32, Collation)]
+  not_null : Array[Int32]
+  integer_pk : Bool
+}
+pub fn TableImage::new(Table, rows? : Array[Array[Cell]], collations? : Array[(Int32, Collation)], not_null? : Array[Int32], integer_pk? : Bool) -> Self
+pub impl Show for TableImage
 
 #derive(Eq, @debug.Debug)
 pub struct TableSummary {

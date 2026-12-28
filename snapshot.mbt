@@ -1,0 +1,300 @@
+///|
+priv struct ImageTable {
+  schema : ImageSchema
+  rows : RowTree[ReadOnlyArray[Cell]]
+  bytes : Int64
+}
+
+///|
+/// An immutable collection of tables. The index and quotas do not enter
+/// equality. Derived snapshots retain the construction limits.
+struct Snapshot {
+  state : ReadOnlyArray[ImageTable]
+  by_name : Map[Bytes, Int32]
+  limits : Limits
+  max_rows : Int32
+}
+
+///|
+pub impl Eq for Snapshot with fn equal(a, b) {
+  if a.state.length() != b.state.length() {
+    return false
+  }
+  for i, table in a.state {
+    let other = b.state[i]
+    if table.schema != other.schema || table.rows != other.rows {
+      return false
+    }
+  }
+  true
+}
+
+///|
+pub impl Show for Snapshot with fn output(self, logger) {
+  let rows = self.state.fold(init=0L, (n, t) => n + t.rows.size().to_int64())
+  logger.write_string("Snapshot(tables=\{self.state.length()}, rows=\{rows})")
+}
+
+///|
+pub impl @debug.Debug for Snapshot with fn to_repr(self) {
+  @debug.Repr::literal(Show::to_string(self))
+}
+
+///|
+fn check_state(
+  limits : Limits,
+  max_rows : Int32,
+  rows : Int64,
+  cells : Int64,
+  bytes : Int64,
+  table_index? : Int32,
+  change_index? : Int32,
+) -> Unit raise ReplayError {
+  if rows > max_rows.to_int64() {
+    raise RowLimit(limit=max_rows, observed=observed(rows))
+  }
+  if cells > limits.max_cells.to_int64() {
+    raise Invalid(
+      session_error(
+        LimitExceeded(Cells, limits.max_cells, observed(cells)),
+        table_index?,
+        change_index?,
+      ),
+    )
+  }
+  if bytes > limits.max_bytes.to_int64() {
+    raise Invalid(
+      session_error(
+        LimitExceeded(TotalBytes, limits.max_bytes, observed(bytes)),
+        table_index?,
+        change_index?,
+      ),
+    )
+  }
+}
+
+///|
+fn image_row_bytes(row : ArrayView[Cell]) -> Int64 {
+  row.fold(init=2L, (n, cell) => n + cell_size(cell))
+}
+
+///|
+/// A bounded stable merge sort over input ordinals. This can propagate a
+/// comparator error directly, and never relies on a comparator as a loop
+/// bound. Already ordered runs require no copying.
+fn ImageSchema::sorted_rows(
+  self : ImageSchema,
+  rows : Array[ReadOnlyArray[Cell]],
+  ti : Int32,
+) -> RowTree[ReadOnlyArray[Cell]] raise ReplayError {
+  let order = Array::makei(rows.length(), i => i)
+  let scratch = Array::make(rows.length(), 0)
+  fn compare(i : Int32, j : Int32) -> Int32 raise ReplayError {
+    self.compare_key(rows[order[i]][:], rows[order[j]][:], ti)
+  }
+  fn sort(lo : Int32, hi : Int32) -> Unit raise ReplayError {
+    if hi - lo < 2 {
+      return
+    }
+    let mid = lo + (hi - lo) / 2
+    sort(lo, mid)
+    sort(mid, hi)
+    if compare(mid - 1, mid) <= 0 {
+      return
+    }
+    let mut i = lo
+    let mut j = mid
+    for k in lo..<hi {
+      if j == hi || (i < mid && compare(i, j) <= 0) {
+        scratch[k] = order[i]
+        i += 1
+      } else {
+        scratch[k] = order[j]
+        j += 1
+      }
+    }
+    for k in lo..<hi {
+      order[k] = scratch[k]
+    }
+  }
+  sort(0, rows.length())
+  let mut duplicate = rows.length()
+  for i in 1..<rows.length() {
+    if compare(i - 1, i) == 0 {
+      duplicate = duplicate.min(order[i])
+    }
+  }
+  if duplicate < rows.length() {
+    raise DuplicateKey(table_index=ti, change_index=duplicate)
+  }
+  let tree = RowTree::build(rows, order, 0, rows.length())
+  self.check_order(tree, ti)
+  tree
+}
+
+///|
+/// A comparison contract cannot be proved for arbitrary callbacks. Audit
+/// all adjacent keys, and also the ends of consecutive triples: a three-key
+/// cycle can otherwise pass every adjacent comparison. Check subtree bounds
+/// so that rotating a node cannot silently invalidate its search path.
+fn ImageSchema::check_order(
+  self : ImageSchema,
+  tree : RowTree[ReadOnlyArray[Cell]],
+  ti : Int32,
+) -> Unit raise ReplayError {
+  guard self.custom_key is Some(col) else { return }
+  fn before(
+    a : ReadOnlyArray[Cell],
+    b : ReadOnlyArray[Cell],
+  ) -> Unit raise ReplayError {
+    if self.compare_key(a[:], b[:], ti) >= 0 {
+      raise InvalidCollation(table_index=ti, column_index=col)
+    }
+  }
+  let mut prev : ReadOnlyArray[Cell]? = None
+  let mut older : ReadOnlyArray[Cell]? = None
+  fn visit(
+    node : RowTree[ReadOnlyArray[Cell]],
+    lo : ReadOnlyArray[Cell]?,
+    hi : ReadOnlyArray[Cell]?,
+  ) -> Unit raise ReplayError {
+    if node is Node(row, _, left, right) {
+      if lo is Some(a) {
+        before(a, row)
+      }
+      if hi is Some(b) {
+        before(row, b)
+      }
+      visit(left, lo, Some(row))
+      if prev is Some(a) {
+        before(a, row)
+      }
+      if older is Some(a) {
+        before(a, row)
+      }
+      older = prev
+      prev = Some(row)
+      visit(right, Some(row), hi)
+    }
+  }
+  visit(tree, None, None)
+}
+
+///|
+/// Validate a complete table image and take ownership. Empty and irregular
+/// Compatible headers are preserved. Constraints and rule lists are
+/// normalized, and an ambiguous key reports its earliest duplicate input row.
+pub fn Snapshot::new(
+  images : Array[TableImage],
+  limits~ : Limits = Limits::default(),
+  max_rows? : Int32,
+) -> Snapshot raise ReplayError {
+  limits.validate() catch {
+    e => raise Invalid(e)
+  }
+  let max_rows = max_rows.unwrap_or(limits.max_cells)
+  if max_rows < 0 {
+    raise InvalidRowLimit(max_rows)
+  }
+  let by_name : Map[Bytes, Int32] = Map([])
+  let entries : Array[(Bytes, ImageTable)] = []
+  let mut count = 0L
+  let mut cells = 0L
+  let mut total = 0L
+  for ti, image in images {
+    let (keys, header_end) = validate_header(image.header, ti, limits, total) catch {
+      e => raise Invalid(e)
+    }
+    let name = fold_name(image.header.raw_name)
+    if by_name.contains(name) {
+      raise Invalid(session_error(SchemaMismatch, table_index=ti))
+    }
+    by_name[name] = ti
+    let schema = ImageSchema::new(image, keys, ti)
+    let width = schema.pk.length()
+    let start = total
+    total = header_end
+    let values : Array[ReadOnlyArray[Cell]] = []
+    for ri, row in image.rows {
+      if row.length() != width {
+        raise Invalid(
+          session_error(WrongWidth, table_index=ti, change_index=ri),
+        )
+      }
+      count += 1L
+      cells += width.to_int64()
+      total += image_row_bytes(row)
+      check_state(
+        limits,
+        max_rows,
+        count,
+        cells,
+        total,
+        table_index=ti,
+        change_index=ri,
+      )
+      for col, cell in row {
+        schema.check_value(cell, ti, ri, col)
+        if schema.pk[col] != 0 {
+          if cell is Null ||
+            cell is Undefined ||
+            (schema.integer_pk && !(cell is Integer(_))) {
+            raise Invalid(
+              session_error(
+                InvalidKey,
+                table_index=ti,
+                change_index=ri,
+                column_index=col,
+              ),
+            )
+          }
+        } else if cell is Undefined {
+          raise Invalid(
+            session_error(
+              InvalidField,
+              table_index=ti,
+              change_index=ri,
+              column_index=col,
+            ),
+          )
+        }
+      }
+      if schema.violation(row) is Some(col) {
+        raise Invalid(
+          session_error(
+            InvalidField,
+            table_index=ti,
+            change_index=ri,
+            column_index=col,
+          ),
+        )
+      }
+      values.push(ReadOnlyArray::makei(width, i => row[i].detach()))
+    }
+    entries.push(
+      (
+        name,
+        { schema, rows: schema.sorted_rows(values, ti), bytes: total - start, },
+      ),
+    )
+  }
+  entries.sort_by((x, y) => x.0.lexical_compare(y.0))
+  let state = ReadOnlyArray::makei(entries.length(), i => {
+    let (name, table) = entries[i]
+    by_name[name] = i
+    table
+  })
+  { state, by_name, limits, max_rows, }
+}
+
+///|
+/// Export fresh mutable arrays, ordered by folded table name and declared
+/// primary key. No result array or header is shared with the snapshot.
+pub fn Snapshot::tables(self : Snapshot) -> Array[TableImage] {
+  Array::makei(self.state.length(), i => {
+    let table = self.state[i]
+    let rows = Array(capacity=table.rows.size())
+    table.rows.each(row => rows.push(row[:].to_owned()))
+    table.schema.to_image(rows)
+  })
+}
