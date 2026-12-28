@@ -205,6 +205,7 @@ fn Snapshot::delta(
   target : Snapshot,
   format : Format,
   budget : DeltaBudget,
+  net? : Array[Array[NetEdit]],
 ) -> Batch raise ReplayError {
   if self.state.length() != target.state.length() {
     raise Invalid(
@@ -219,6 +220,14 @@ fn Snapshot::delta(
     let table = source.schema.header()
     let columns = source.schema.columns
     source.differences(target.state[ti], ti, (before, after) => {
+      if net is Some(index) {
+        index[ti].push({
+          group: tables.length(),
+          change: table.changes.length(),
+          before,
+          after,
+        })
+      }
       if before is Some(a) && after is Some(b) && columns.all(i => a[i] == b[i]) {
         budget.update_row(table, a, b, format)
       } else {

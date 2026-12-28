@@ -226,6 +226,15 @@ pub struct ConflictReport {
 pub impl Show for ConflictReport
 
 #derive(Eq, @debug.Debug)
+pub(all) enum Decision {
+  Local
+  Remote
+  KeepBase
+  Pending
+}
+pub impl Show for Decision
+
+#derive(Eq, @debug.Debug)
 pub(all) enum DecodeMode {
   Compatible
   Strict
@@ -323,6 +332,19 @@ pub(all) enum Op {
 }
 pub impl Show for Op
 
+#derive(Eq, @debug.Debug)
+pub struct Reconciliation {
+  local_state : Snapshot
+  remote_state : Snapshot
+  local_diff : Batch
+  remote_diff : Batch
+  preview : Snapshot
+  report : ConflictReport
+  pending : Int32
+  from_base : Batch?
+}
+pub impl Show for Reconciliation
+
 type Snapshot
 #as_free_fn
 pub fn Snapshot::apply(Self, Batch, filter? : (Bytes) -> Bool raise, on_conflict? : (ApplyConflict) -> ApplyAction raise, limits? : Limits) -> ApplyResult raise ReplayError
@@ -330,6 +352,7 @@ pub fn Snapshot::apply(Self, Batch, filter? : (Bytes) -> Bool raise, on_conflict
 pub fn Snapshot::diff(Self, Self, format? : Format, limits? : Limits) -> Batch raise ReplayError
 pub fn Snapshot::invert(Self, Batch, limits? : Limits) -> Batch raise ReplayError
 pub fn Snapshot::new(Array[TableImage], limits? : Limits, max_rows? : Int32) -> Self raise ReplayError
+pub fn Snapshot::reconcile(Self, Batch, Batch, decide? : (Bytes, Conflict) -> Decision raise, limits? : Limits) -> Reconciliation raise ReplayError
 pub fn Snapshot::tables(Self) -> Array[TableImage]
 pub impl Eq for Snapshot
 pub impl Show for Snapshot

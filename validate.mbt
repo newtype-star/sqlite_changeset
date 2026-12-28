@@ -70,10 +70,15 @@ fn validate_header(
   ti : Int32,
   limits : Limits,
   prior : Int64,
+  prior_tables~ : Int32 = 0,
 ) -> (Array[Int32], Int64) raise SessionError {
-  if ti >= limits.max_tables {
+  if ti >= limits.max_tables - prior_tables {
     raise session_error(
-      LimitExceeded(Tables, limits.max_tables, ti + 1),
+      LimitExceeded(
+        Tables,
+        limits.max_tables,
+        observed(prior_tables.to_int64() + ti.to_int64() + 1L),
+      ),
       table_index=ti,
     )
   }
@@ -110,12 +115,21 @@ fn validate_header(
 fn validate_batch(
   batch : Batch,
   limits : Limits,
+  prior_bytes~ : Int32 = 0,
+  prior_cells~ : Int32 = 0,
+  prior_tables~ : Int32 = 0,
 ) -> (Int32, Int32) raise SessionError {
   limits.validate()
-  let mut total = 0L
-  let mut cells = 0
+  let mut total = prior_bytes.to_int64()
+  let mut cells = prior_cells
   for ti, table in batch.tables {
-    let (keys, header_end) = validate_header(table, ti, limits, total)
+    let (keys, header_end) = validate_header(
+      table,
+      ti,
+      limits,
+      total,
+      prior_tables~,
+    )
     total = header_end
     let width = table.column_count()
     for ri, change in table.changes {
