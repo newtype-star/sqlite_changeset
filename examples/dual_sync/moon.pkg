@@ -1,0 +1,13 @@
+import {
+  "newtype-star/sqlite_changeset" @cs,
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/encoding/hex",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+}
+
+options(
+  pkgtype: { "kind": "foreign_library" },
+  link: { "js": { "format": "esm" } },
+)
