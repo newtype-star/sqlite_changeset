@@ -8,9 +8,11 @@ import { pathToFileURL } from 'node:url'
 import { commit, open, record, snapshot, verify } from './database.mjs'
 import { baseline, expected, local, remote } from './fixtures.mjs'
 
-assert.equal(process.version, 'v24.22.1')
 open(':memory:', db => {
-  assert.equal(db.prepare('SELECT sqlite_version() v').get().v, '3.53.4')
+  console.log('Node', process.version, 'SQLite', db.prepare('SELECT sqlite_version() v').get().v)
+  for (const method of ['createSession', 'applyChangeset']) {
+    assert.equal(typeof db[method], 'function', `node:sqlite requires DatabaseSync.${method}()`)
+  }
   for (const flag of ['ENABLE_SESSION', 'ENABLE_PREUPDATE_HOOK']) {
     assert.equal(db.prepare('SELECT sqlite_compileoption_used(?) ok').get(flag).ok, 1, flag)
   }

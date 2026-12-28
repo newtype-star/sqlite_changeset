@@ -1,7 +1,8 @@
 # Two offline SQLite replicas
 
-Run from the repository root with Node v24.22.1 (SQLite 3.53.4 with Session
-and preupdate support) and MoonBit 1.0 RC3 on `PATH`.
+Run from the repository root with MoonBit 1.0 RC3 on `PATH` and a Node build
+whose `node:sqlite` provides `createSession` and `applyChangeset` with SQLite
+Session and preupdate support. CI uses Node v24.22.1 with SQLite 3.53.4.
 
 ```sh
 node examples/dual_sync/run.mjs

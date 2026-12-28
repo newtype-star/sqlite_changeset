@@ -5,6 +5,8 @@ priv struct Inputs {
   base : @cs.Snapshot
   left : @cs.Batch
   right : @cs.Batch
+  local_warnings : Array[String]
+  remote_warnings : Array[String]
 }
 
 ///|
@@ -30,6 +32,9 @@ fn parse_choices(
   known : Map[String, Bool],
 ) -> Map[String, @cs.Decision] raise {
   let bad = Failure("Unknown, duplicate or expired choice.")
+  guard raw.length() <= 262144 else {
+    raise Failure("Choice JSON exceeds 262,144 UTF-16 code units.")
+  }
   guard @json.parse(raw) is Array(items) && items.length() <= known.length() else {
     raise bad
   }
@@ -114,6 +119,8 @@ fn review(
     "resolved": rec.report.resolved.map(decision),
     "net": net,
     "patch": input.left.format == Patchset,
+    "localWarnings": input.local_warnings,
+    "remoteWarnings": input.remote_warnings,
     "changeset": changeset,
     "patchset": patchset,
   }
@@ -146,6 +153,8 @@ fn open_inputs(
     base,
     left: left.detach(),
     right: right.detach(),
+    local_warnings: left.lint().map(warning),
+    remote_warnings: right.lint().map(warning),
   }
   let (response, known) = review(input, Map([]))
   cache.val = Some((input, known))

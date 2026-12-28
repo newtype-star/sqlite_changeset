@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -151,7 +152,7 @@ fn main {
 }
 `;
 
-const build = process.env.RUNNER_TEMP || join(root, '_build');
+const build = process.env.RUNNER_TEMP || tmpdir();
 mkdirSync(build, { recursive: true });
 assert(lstatSync(build).isDirectory());
 const scratch = mkdtempSync(join(build, 'pc-'));

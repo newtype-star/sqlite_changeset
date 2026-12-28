@@ -15,7 +15,7 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     app = root / "examples" / "inspector"
-    core = Path(os.environ.get("MOON_HOME", Path.home() / ".moon")) / "lib" / "core"
+    core = Path(os.environ.get("MOON_HOME") or (Path.home() / ".moon")) / "lib" / "core"
     paths = {name: app / name for name in (
         "index.html", "inspector.css", "inspector.js", "engine.js", "README.md"
     )}

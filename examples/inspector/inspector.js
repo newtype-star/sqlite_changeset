@@ -91,9 +91,11 @@ function start({ sqlite, samples }) {
       file.accept = ".json,application/json";
     }
     field.value = entry.value;
+    let readVersion = 0;
 
     function edit(value, error = "", declared = null) {
       if (!box.isConnected) return;
+      ++readVersion;
       invalidate();
       const version = inputVersion;
       state.index = picker.value = "";
@@ -101,7 +103,7 @@ function start({ sqlite, samples }) {
       entry.error = error;
       entry.declared = declared;
       if (field.value !== value) field.value = value;
-      feedback.textContent = "";
+      setFeedback(index, "");
       timer = setTimeout(() => { if (version === inputVersion) render(); }, 100);
     }
 
@@ -109,14 +111,14 @@ function start({ sqlite, samples }) {
       if (files.length !== 1) return edit("", "Choose one file per input.");
       const source = files[0];
       edit("");
-      const version = inputVersion;
+      const ticket = readVersion;
       try {
         const value = base ? await readBaseline(source) : await fileText(source, scale);
         const declared = !base && !source.size && (/\.patchset$/i.test(source.name)
           ? "P" : /\.changeset$/i.test(source.name) ? "T" : null);
-        if (version === inputVersion) edit(value, "", declared);
+        if (ticket === readVersion) edit(value, "", declared);
       } catch (error) {
-        if (version === inputVersion) edit("", error.message);
+        if (ticket === readVersion) edit("", error.message);
       }
     }
 
@@ -152,16 +154,26 @@ function start({ sqlite, samples }) {
   }
 
   function inputFormat() {
+    if (format.value !== "auto") return format.value;
     const declared = new Set(state.entries.map(x => x.declared).filter(Boolean));
-    if (format.value !== "auto") declared.add(format.value);
-    if (declared.size > 1) throw Error("FormatMismatch · Empty files declare different formats.");
+    if (declared.size > 1) return null;
     return declared.values().next().value || "auto";
   }
 
-  function inspect(entry, i) {
+  function setFeedback(i, text, invalid = false) {
     const box = sources.children[i], feedback = box.querySelector(".feedback");
+    box.querySelector("textarea").setAttribute("aria-invalid", String(invalid));
+    feedback.classList.toggle("error", invalid);
+    feedback.textContent = visibleText(text);
+  }
+
+  function inspect(entry, i, hint) {
     const base = mode === "workbench" && !i;
     let data, error = entry.error;
+    if (entry.declared && entry.declared !== hint) {
+      error = hint ? `FormatMismatch · Empty file declares ${entry.declared}, expected ${hint}.`
+        : "FormatMismatch · Empty files declare different formats.";
+    }
     if (!error && entry.value.trim()) {
       try {
         if (base) {
@@ -172,24 +184,22 @@ function start({ sqlite, samples }) {
         } else {
           const input = bytes(entry.value, mode === "inspect" ? 2 : 1);
           data = mode === "workbench" ? { input, bytes: input.length } :
-            { ...JSON.parse(inspectInput(input, inputFormat(), mode !== "inspect")), input };
+            { ...JSON.parse(inspectInput(input, hint, mode !== "inspect")), input };
         }
         error = data.error;
       } catch (e) {
         error = e.message;
       }
     }
-    box.querySelector("textarea").setAttribute("aria-invalid", String(Boolean(error)));
-    feedback.classList.toggle("error", Boolean(error));
     entry.invalid = error;
     let label = "Waiting for input";
     if (data && !error) {
-      const inferred = data.bytes === 0 && mode !== "inspect" && inputFormat() === "auto";
+      const inferred = data.bytes === 0 && mode !== "inspect" && hint === "auto";
       const type = inferred ? "Empty · format inferred" : data.patch === null ? "P · Patchset" : "T · Changeset";
       label = mode === "workbench" ? `${base ? "UTF-8" : entry.declared || "Session"} · ${data.bytes} B`
         : `${type} · ${data.bytes} B · ${count(data.changes, "change")}`;
     }
-    feedback.textContent = visibleText(error || label);
+    setFeedback(i, error || label, Boolean(error));
     return error ? null : data;
   }
 
@@ -198,13 +208,20 @@ function start({ sqlite, samples }) {
     status.className = "error";
   }
 
+  function showWarnings(i, warnings) {
+    if (!warnings.length) return;
+    const details = node("details", "", "notice warning");
+    details.append(node("summary", state.labels[i] + " · " + count(warnings.length, "warning")));
+    for (const text of warnings) details.append(node("p", text));
+    view.append(details);
+  }
+
   function render() {
     clearTimeout(timer);
     status.className = "";
     view.replaceChildren();
-    let hint;
-    try { hint = inputFormat(); } catch (error) { return problem(error.message); }
-    const inputs = state.entries.map(inspect);
+    const hint = inputFormat();
+    const inputs = state.entries.map((entry, i) => inspect(entry, i, hint));
     if (inputs.some(data => !data)) {
       const bad = state.entries.findIndex(x => x.invalid);
       if (bad !== -1) return problem(state.labels[bad] + " · " + state.entries[bad].invalid);
@@ -216,10 +233,15 @@ function start({ sqlite, samples }) {
       try {
         const [base, left, right] = inputs;
         const report = JSON.parse(openWorkbench(inputVersion, base.input, left.input, right.input, hint));
-        if (report.error) return problem(report.error);
+        if (report.error) {
+          const error = report.error.replace(/^Failure: /, "");
+          const i = ["Base", "Local", "Remote"].findIndex(label => error.startsWith(label + " · "));
+          if (i !== -1) setFeedback(i, error, true);
+          return problem(error);
+        }
         for (const i of [1, 2]) {
           const type = report.patch ? "P · Patchset" : "T · Changeset";
-          sources.children[i].querySelector(".feedback").textContent = `${type} · ${inputs[i].bytes} B`;
+          setFeedback(i, `${type} · ${inputs[i].bytes} B`);
         }
         showReview(report);
       } catch (error) {
@@ -229,13 +251,7 @@ function start({ sqlite, samples }) {
       return;
     }
     const [a, b] = inputs;
-    inputs.forEach((data, i) => {
-      if (!data.warnings.length) return;
-      const details = node("details", "", "notice warning");
-      details.append(node("summary", state.labels[i] + " · " + count(data.warnings.length, "warning")));
-      for (const text of data.warnings) details.append(node("p", text));
-      view.append(details);
-    });
+    inputs.forEach((data, i) => showWarnings(i, data.warnings));
     if (mode === "inspect") {
       status.textContent = `${count(a.tables.length, "table group")} · ${a.inserts} inserted · ${a.updates} updated · ${a.deletes} deleted · ${a.indirect} indirect`;
       view.append(projection(a));
@@ -284,6 +300,8 @@ function start({ sqlite, samples }) {
     const version = inputVersion;
     view.replaceChildren();
     status.className = "";
+    showWarnings(1, report.localWarnings);
+    showWarnings(2, report.remoteWarnings);
     const automatic = report.resolved.length ? ` · ${report.resolved.length} auto-resolved` : "";
     status.textContent = `${report.pending} pending · ${count(report.conflicts.length, "conflict")}${automatic} · ${count(report.net, "net record")}`;
     if (error) problem("Choice rejected. Showing the previous preview. " + error);
@@ -420,12 +438,14 @@ async function fileText(file, scale = 1) {
 
 function count(n, name) { return n + " " + name + (n === 1 ? "" : "s"); }
 
-function excerpt(text) {
-  if (text.length <= 160) return text;
+function shorten(text, limit) {
+  if (text.length <= limit) return text;
   // Bound text nodes even when one key holds nearly the entire input.
-  const end = /[\uD800-\uDBFF]/.test(text[159]) ? 159 : 160;
+  const end = /[\uD800-\uDBFF]/.test(text[limit - 1]) ? limit - 1 : limit;
   return text.slice(0, end) + "… [preview shortened]";
 }
+
+function excerpt(text) { return shorten(text, 160); }
 
 function reviewTables(box, report, control) {
   const byRow = new Map();
@@ -644,7 +664,7 @@ function compare(box, report) {
       finding.scope = "row";
       const table = report.local[decision.localTable];
       const location = decision.column == null ? "" : " · C" + decision.column;
-      finding.append(node("span", table.name.slice(0, 64) + location, "meta"));
+      finding.append(node("span", shorten(table.name, 64) + location, "meta"));
       tr.append(finding);
       for (const side of ["local", "remote"]) {
         const data = report[side][decision[side + "Table"]];

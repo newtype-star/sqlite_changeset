@@ -59,7 +59,7 @@ Each `Conflict` indexes `local_diff` and `remote_diff`, the two normalized chang
 
 Use MoonBit 1.0 RC3 (`59b6157b9`). For local development, put this library and your application in a [MoonBit workspace](https://docs.moonbitlang.com/en/latest/toolchain/moon/workspace.html). Import `"newtype-star/sqlite_changeset@0.2.0"` in the application's `moon.mod` and `"newtype-star/sqlite_changeset"` in its `moon.pkg`. The default alias is `@sqlite_changeset`.
 
-Run the following in a source checkout. The Node examples use the SQLite Session extension in Node 24.22.1 and need no npm packages.
+Run the following in a source checkout. The Node examples require `node:sqlite` with Session and preupdate support. CI uses Node 24.22.1. No npm packages are required.
 
 ```sh
 moon test --target wasm --release --frozen --deny-warn
@@ -263,7 +263,7 @@ Use `base.invert(t)` for the net rollback of consecutive changesets with an exac
 
 ## Verification
 
-The local test matrix covers Wasm, Wasm GC and JS on Windows x64, plus the same three and native GCC on openKylin under WSL. Each target runs 142 tests, including all six examples on this page. The four runners agree byte for byte on 425 framed commands.
+The local test matrix covers Wasm, Wasm GC and JS on Windows x64, plus the same three and native GCC on openKylin under WSL. Each target runs 147 tests, including all six examples on this page. The four runners agree byte for byte on 425 framed commands.
 
 | Check | Seed 39 or fixed fixtures |
 | --- | --- |
@@ -275,7 +275,7 @@ The local test matrix covers Wasm, Wasm GC and JS on Windows x64, plus the same 
 | Concurrent edits without an image | 330 pairs across 11 scenarios and 12 fixed pairs |
 | Streaming and robustness | 37 bytewise inputs, 16 faults, 256 random splits and truncations, 10,000 perturbations, 1,125 prefixes per mode |
 | Original C byte checks | 86 inversions and 28 compositions per format |
-| Regression gates | 29/29 logic mutations detected. Wasm covered 2,438/2,449 production points (99.55%) |
+| Regression gates | 29/29 logic mutations detected. Wasm covered 2,468/2,479 production points (99.56%) |
 
 A second seed (`20261228`) exercised 12,000 additional C replay cases. The [compatibility notes](docs/compatibility.md) describe the generated domain, fixed counterexamples and error coordinates. See [benchmarks](docs/benchmarks.md) for 1k, 10k and 100k rows, comparison counts, heap retention and process memory. In a source checkout, `harness/README.md` gives the commands to rerun each check.
 

@@ -5,10 +5,10 @@ fn baseline_cell(value : Json) -> @cs.Cell raise {
   match value {
     Array([String("n")]) => Null
     Array([String("i"), String(text)]) => {
-      let error = Failure("Expected a decimal Int64.")
+      let error = Failure("Expected a canonical decimal Int64.")
       guard text.length() <= 20 else { raise error }
       let n = @string.parse_int64(text, radix=10) catch { _ => raise error }
-      guard n.to_string() == text || text == "-0" else { raise error }
+      guard n.to_string() == text else { raise error }
       Integer(n)
     }
     Array([String("r"), String(raw)]) if raw.length() == 16 => {
@@ -93,14 +93,14 @@ fn parse_baseline(raw : String) -> @cs.Snapshot raise {
   guard raw.length() <= 1048576 else {
     raise Failure("Baseline exceeds 1 MiB.")
   }
-  // RC3 bounds max_nesting_depth at 128 by default. The explicit argument
-  // is deprecated. The array patterns below admit only six levels.
+  // RC3 switches to an explicit stack after 128 levels by default.
+  // The baseline array patterns admit at most six levels.
   let json = @json.parse(
     raw,
     preserve_number_repr=true,
     reject_duplicate_keys=true,
   ) catch {
-    _ => raise Failure("Invalid baseline JSON or nesting exceeds 128.")
+    _ => raise Failure("Invalid baseline JSON.")
   }
   guard json is Array([Number(_, repr=Some("1")), Array(images)]) else {
     raise Failure("Expected [1, tables] for baseline version 1.")

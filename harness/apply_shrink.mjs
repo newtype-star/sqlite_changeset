@@ -99,7 +99,14 @@ async function minimize(original, predicate) {
     for (const candidate of reductions(reduced)) {
       if (!valid(candidate)) continue
       probes++
-      if (await predicate(materialize(candidate))) {
+      let input
+      try {
+        input = materialize(candidate)
+      } catch {
+        // A plan that cannot be recorded is not a reproducer.
+        continue
+      }
+      if (await predicate(input)) {
         next = candidate
         break
       }

@@ -25,7 +25,16 @@ class Element {
     this.children = [];
   }
   get isConnected() { return this.root || Boolean(this.parent?.isConnected); }
-  classList = { add() {}, remove() {}, toggle() {} };
+  classList = {
+    add: name => this.classList.toggle(name, true),
+    remove: name => this.classList.toggle(name, false),
+    toggle: (name, active) => {
+      const classes = new Set(this.className.split(" ").filter(Boolean));
+      if (active) classes.add(name);
+      else classes.delete(name);
+      this.className = [...classes].join(" ");
+    },
+  };
   addEventListener() {}
   setAttribute(name, value) {
     assert.notEqual(name.toLowerCase(), "style", "CSP blocks inline styles");
@@ -123,6 +132,13 @@ const box = (i = 0) => get("sources").children[i];
 const view = get("view"), status = get("status");
 const mode = value => get("operation").onchange({ target: { value } });
 const choose = (id, value) => { get(id).value = value; get(id).onchange(); };
+function checkFeedback(i, error) {
+  const field = box(i).querySelector("textarea"), feedback = box(i).querySelector(".feedback");
+  assert.equal(field["aria-describedby"], feedback.id);
+  assert.equal(field["aria-invalid"], String(Boolean(error)));
+  assert.equal(feedback.className.split(" ").includes("error"), Boolean(error));
+  if (error) assert.match(feedback.textContent, error);
+}
 function edit(...entries) {
   entries.forEach((value, i) => {
     const field = box(i).querySelector("textarea");
@@ -135,6 +151,16 @@ async function drop(i, file) {
   box(i).ondrop({ preventDefault() {}, dataTransfer: { files: [file] } });
   await setImmediate();
   tick();
+}
+async function delayedDrop(i) {
+  const read = Promise.withResolvers();
+  await drop(i, { name: i ? "packet.bin" : "base.json", size: 1, arrayBuffer: () => read.promise });
+  return async value => {
+    if (value instanceof Error) read.reject(value);
+    else read.resolve(new TextEncoder().encode(value).buffer);
+    await setImmediate();
+    tick();
+  };
 }
 async function checkDownload(name, header, length, index = 0) {
   download = null;
@@ -245,8 +271,16 @@ for (const [bits, label] of [
 }
 
 mode("merge");
-choose("policy", "abort");
+choose("policy", "local");
 const comparison = () => view.querySelector(".compare").textContent;
+// The opening quote puts the two surrogate pairs across offsets 64 and 160.
+const longName = "a".repeat(62) + "😀" + "b".repeat(94) + "😀";
+const insert = "54020100" + Buffer.from(longName).toString("hex") + "001200" + one;
+edit(insert + A, insert + B);
+assert.match(comparison(), /a{62}…/);
+assert.match(view.textContent, /b{94}…/);
+assert.ok(view.textContent.isWellFormed());
+choose("policy", "abort");
 for (const patch of [false, true]) {
   const header = patch ? "500201007400" : h;
   const replace = header + "0900" + one + (patch ? "" : A) + "1200" + realOne + A;
@@ -388,7 +422,14 @@ tick(99);
 assert.ok(!view.children.length);
 tick(1);
 assert.match(status.textContent, /Base.*version/);
+checkFeedback(0, /version/);
+box(0).querySelector(".clear").click();
+checkFeedback(0);
+assert.equal(box(0).querySelector(".feedback").textContent, "");
+edit(base, "54", remote);
+checkFeedback(1, /UnexpectedEof/);
 edit(base, local, remote);
+checkFeedback(1);
 assert.match(status.textContent, /3 pending/);
 
 choose("example", 1);
@@ -396,8 +437,10 @@ assert.equal(controls().length, 2);
 assert.match(view.textContent, /NOCASE/);
 assert.match(view.textContent, /DELETE \+ INSERT #0/);
 assert.match(view.textContent, /Whole key/);
+assert.match(view.textContent, /Local · 1 warning.*DuplicateTableGroup/);
 decide(0, "local");
 decide(1, "remote");
+assert.match(view.textContent, /Remote · 1 warning.*DuplicateTableGroup/);
 for (const [i, [name, tag]] of [["changeset", 0x54], ["patchset", 0x50]].entries()) {
   const data = await checkDownload("from-base." + name, tag, undefined, i);
   const db = aliasesDatabase();
@@ -438,14 +481,22 @@ await drop(1, new File([], "empty.PATCHSET"));
 await checkDownload("from-base.patchset", undefined, 0);
 await drop(2, new File([], "empty.changeset"));
 assert.match(status.textContent, /FormatMismatch/);
+checkFeedback(0);
+checkFeedback(1, /FormatMismatch/);
+checkFeedback(2, /FormatMismatch/);
 assert.ok(!view.querySelector(".primary"));
+choose("format", "P");
+checkFeedback(1);
+checkFeedback(2, /FormatMismatch/);
 await drop(2, new File([], "empty.patchset"));
+checkFeedback(2);
 await checkDownload("from-base.patchset", undefined, 0);
 choose("format", "T");
 assert.match(status.textContent, /FormatMismatch/);
 choose("format", "auto");
 edit(base, t, p);
 assert.match(status.textContent, /Remote.*FormatMismatch/);
+checkFeedback(2, /FormatMismatch/);
 edit(base, "0x", p);
 await checkDownload("from-base.patchset", 0x50, 22);
 choose("format", "T");
@@ -453,23 +504,39 @@ assert.ok(!view.querySelector(".primary"));
 choose("format", "auto");
 edit(base, t, t.replace("014100", "014300"));
 assert.match(status.textContent, /Remote.*OldMismatch.*1/);
+checkFeedback(2, /OldMismatch/);
 assert.ok(!view.querySelector(".primary"));
 
+// A pending baseline survives both log imports and a format switch.
+const finishBase = await delayedDrop(0);
+await Promise.all([drop(1, new File([local], "left.hex")), drop(2, new File([remote], "right.hex"))]);
+choose("format", "T");
+await finishBase(base);
+assert.deepEqual([0, 1, 2].map(i => box(i).querySelector("textarea").value), [base, local, remote]);
+assert.match(status.textContent, /3 pending/);
+const failLocal = await delayedDrop(1);
+choose("format", "auto");
+await failLocal(Error("Read failed"));
+checkFeedback(1, /Read failed/);
+
 // A later intent invalidates slow reads, even in a still-connected editor.
-const slow = Promise.withResolvers();
-const delayed = { name: "base.json", size: 2, arrayBuffer: () => slow.promise };
-await drop(0, delayed);
+const edited = await delayedDrop(1);
+edit(base, local);
+await edited(Error("Stale error"));
+assert.equal(box(1).querySelector("textarea").value, local);
+checkFeedback(1);
+const cleared = await delayedDrop(1);
+box(1).querySelector(".clear").click();
+await cleared("x");
+assert.equal(box(1).querySelector("textarea").value, "");
+checkFeedback(1);
+const slow = await delayedDrop(0);
 await drop(0, new File([base], "base.json"));
-slow.resolve(new TextEncoder().encode("[]").buffer);
-await setImmediate();
-tick();
+await slow("[]");
 assert.equal(box().querySelector("textarea").value, base);
-const later = Promise.withResolvers();
-await drop(1, { name: "packet.bin", size: 1, arrayBuffer: () => later.promise });
+const later = await delayedDrop(1);
 choose("example", 3);
-later.resolve(new Uint8Array([255]).buffer);
-await setImmediate();
-tick();
+await later("x");
 assert.equal(box(1).querySelector("textarea").value, cases[3][2]);
 const held = box(1).querySelector("textarea");
 held.value = "FF";
@@ -502,6 +569,9 @@ assert.equal(focused, box(0).querySelector("textarea"));
 const baseOf = (v, nn = [], key = ["i", "1"]) =>
   JSON.stringify([1, [["74", "0100", ["BINARY", "BINARY"], nn, false, [[key, v]]]]]);
 const small = baseOf(["t", "41"]);
+edit(small, h + "1700" + one + A + key(2) + B, "0x");
+assert.match(view.textContent, /Local · 1 warning.*ExplicitNewKey · group 0 · row 0 · C0/);
+assert.doesNotMatch(view.textContent, /Remote · 1 warning/);
 const valid = baseOf(["i", "9223372036854775807"], [0, 1], ["i", "-9223372036854775808"]);
 edit(valid, "0x", "0x");
 await checkDownload("from-base.changeset", undefined, 0);
@@ -513,7 +583,7 @@ for (const invalid of [
   small.replace("[]", "[1,1]"), small.replace("[]", "[2]"),
   baseOf(["n"], [1]), baseOf(["n"], [], ["n"]), baseOf(["n", 0]),
   baseOf(["i", "9223372036854775808"]), baseOf(["i", "-9223372036854775809"]),
-  baseOf(["i", "01"]), baseOf(["i", "+1"]), baseOf(["i", "1_0"]), baseOf(["i", 1]),
+  baseOf(["i", "-0"]), baseOf(["i", "01"]), baseOf(["i", "+1"]), baseOf(["i", "1_0"]), baseOf(["i", 1]),
   baseOf(["r", "7ff8000000000001"]), baseOf(["r", "f".repeat(15)]),
   baseOf(["r", "z".repeat(16)]), baseOf(["t", "a"]), baseOf(["b", "xz"]),
   baseOf(["b", "00".repeat(262144)]),
@@ -616,6 +686,8 @@ const lhs = bytes(local), rhs = bytes(remote);
 assert.match(JSON.parse(openWorkbench(70, base.padEnd(1048577), lhs, rhs, "auto")).error, /1 MiB/);
 assert.match(JSON.parse(openWorkbench(70, small, bytes(rows(1, 129, 1)), rhs, "auto")).error, /Local.*128 changes/);
 const first = JSON.parse(openWorkbench(71, base, lhs, rhs, "auto"));
+assert.equal(JSON.parse(resolveWorkbench(71, "[]".padEnd(262144))).pending, 3);
+assert.match(JSON.parse(resolveWorkbench(71, "[]".padEnd(262145))).error, /262,144/);
 lhs.fill(0);
 rhs.fill(255);
 const choices = first.conflicts.map(({ key }, i) => [key, ["local", "remote", "base"][i]]);

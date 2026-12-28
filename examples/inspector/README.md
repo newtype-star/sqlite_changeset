@@ -13,6 +13,8 @@ A patchset (P) omits old non-key values. Successful replay cannot authenticate t
 
 Group, change (`#`) and column (`C`) indices start at zero. Workbench change indices refer to the normalized per-branch changesets. A spelling replacement points at the DELETE. The row number in each table counts affected logical rows starting at one. The preview shortens long display strings while retaining the original bytes.
 
+Expand **Local** or **Remote** warnings to see findings from `Batch::lint()` on the original input. For example, `ExplicitNewKey` flags a new primary key in a changeset UPDATE. Replay looks up the old key and ignores the new key slots.
+
 ## Bring your own baseline
 
 The first editor accepts a UTF-8 JSON file or pasted text. This example describes `t(id INTEGER PRIMARY KEY, v TEXT, w BLOB)` containing `(1, 'A', x'007F')`. Use the 27-byte update from Inspect as the local log, and `0x` as the remote log.
@@ -33,7 +35,9 @@ The outer array holds version `1` and a list of tables. Each table has exactly s
 | Integer key | JSON boolean, true only for a single key aliasing the rowid |
 | Rows | Complete rows of tagged cells in physical column order |
 
-Cells are `["n"]` for SQL NULL, `["i","-7"]` for a decimal Int64, `["r","8000000000000000"]` for a 16-digit big-endian binary64 bit pattern, `["t","61ff"]` for raw TEXT, or `["b",""]` for an empty BLOB. Hex accepts either case and requires complete pairs. NaN is rejected. MoonBit parses the original JSON with bounded nesting and preserves numeric tokens, so `1.0` and `1e0` are invalid column indices.
+Cells are `["n"]` for SQL NULL, `["i","-7"]` for a canonical decimal Int64, `["r","8000000000000000"]` for a 16-digit big-endian binary64 bit pattern, `["t","61ff"]` for raw TEXT, or `["b",""]` for an empty BLOB. Use `"0"` for integer zero. The REAL example preserves negative zero. Hex accepts either case and requires complete pairs. NaN is rejected.
+
+MoonBit preserves numeric tokens, so `1.0` and `1e0` are invalid column indices. The RC3 JSON parser switches to an explicit stack after 128 levels by default. The baseline schema accepts at most six nested arrays.
 
 ## Other modes
 
