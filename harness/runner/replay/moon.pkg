@@ -1,5 +1,6 @@
 import {
   "newtype-star/session_oracle" @runner,
+  "moonbitlang/core/buffer",
   "moonbitlang/core/encoding/base64",
 }
 

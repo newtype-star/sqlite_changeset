@@ -1,5 +1,6 @@
 import {
   "newtype-star/sqlite_changeset" @cs,
   "moonbitlang/core/buffer",
+  "moonbitlang/core/encoding/hex",
   "moonbitlang/core/encoding/utf8",
 }
