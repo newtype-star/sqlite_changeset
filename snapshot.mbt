@@ -11,8 +11,7 @@ priv struct ImageTable {
 struct Snapshot {
   state : ReadOnlyArray[ImageTable]
   by_name : Map[Bytes, Int32]
-  limits : Limits
-  max_rows : Int32
+  quota : StateQuota
 }
 
 ///|
@@ -41,31 +40,54 @@ pub impl @debug.Debug for Snapshot with fn to_repr(self) {
 }
 
 ///|
-fn check_state(
-  limits : Limits,
-  max_rows : Int32,
+/// Limits exposed on the wire use Int32. A pending union may temporarily
+/// exceed such a ceiling even when each source fits. Only error payloads
+/// saturate. Never truncate the actual inherited allowance of that preview.
+priv struct StateQuota {
+  max_rows : Int64
+  max_cells : Int64
+  max_bytes : Int64
+}
+
+///|
+fn StateQuota::including(
+  self : StateQuota,
+  rows : Int64,
+  cells : Int64,
+  bytes : Int64,
+) -> StateQuota {
+  {
+    max_rows: self.max_rows.max(rows),
+    max_cells: self.max_cells.max(cells),
+    max_bytes: self.max_bytes.max(bytes),
+  }
+}
+
+///|
+fn StateQuota::check(
+  self : StateQuota,
   rows : Int64,
   cells : Int64,
   bytes : Int64,
   table_index? : Int32,
   change_index? : Int32,
 ) -> Unit raise ReplayError {
-  if rows > max_rows.to_int64() {
-    raise RowLimit(limit=max_rows, observed=observed(rows))
+  if rows > self.max_rows {
+    raise RowLimit(limit=observed(self.max_rows), observed=observed(rows))
   }
-  if cells > limits.max_cells.to_int64() {
+  if cells > self.max_cells {
     raise Invalid(
       session_error(
-        LimitExceeded(Cells, limits.max_cells, observed(cells)),
+        LimitExceeded(Cells, observed(self.max_cells), observed(cells)),
         table_index?,
         change_index?,
       ),
     )
   }
-  if bytes > limits.max_bytes.to_int64() {
+  if bytes > self.max_bytes {
     raise Invalid(
       session_error(
-        LimitExceeded(TotalBytes, limits.max_bytes, observed(bytes)),
+        LimitExceeded(TotalBytes, observed(self.max_bytes), observed(bytes)),
         table_index?,
         change_index?,
       ),
@@ -227,6 +249,11 @@ pub fn Snapshot::new(
   if max_rows < 0 {
     raise InvalidRowLimit(max_rows)
   }
+  let quota : StateQuota = {
+    max_rows: max_rows.to_int64(),
+    max_cells: limits.max_cells.to_int64(),
+    max_bytes: limits.max_bytes.to_int64(),
+  }
   let by_name : Map[Bytes, Int32] = Map([])
   let entries : Array[(Bytes, ImageTable)] = []
   let mut count = 0L
@@ -255,15 +282,7 @@ pub fn Snapshot::new(
       count += 1L
       cells += width.to_int64()
       total += image_row_bytes(row)
-      check_state(
-        limits,
-        max_rows,
-        count,
-        cells,
-        total,
-        table_index=ti,
-        change_index=ri,
-      )
+      quota.check(count, cells, total, table_index=ti, change_index=ri)
       for col, cell in row {
         schema.check_value(cell, ti, ri, col)
         if schema.pk[col] != 0 {
@@ -315,7 +334,7 @@ pub fn Snapshot::new(
     by_name[name] = i
     table
   })
-  { state, by_name, limits, max_rows, }
+  { state, by_name, quota, }
 }
 
 ///|

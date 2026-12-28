@@ -363,20 +363,13 @@ fn Snapshot::commit(
   if pending {
     // Every displayed cell comes from B, L or R. Give only this provisional
     // view enough space to represent itself. A new decision restarts at B.
-    let limits = Limits::new(
-      max_columns=self.limits.max_columns,
-      max_tables=self.limits.max_tables,
-      max_cells=self.limits.max_cells.max(observed(cells)),
-      max_bytes=self.limits.max_bytes.max(observed(bytes)),
-    )
     return {
       ..self,
       state: ReadOnlyArray::from_array(state),
-      limits,
-      max_rows: self.max_rows.max(observed(rows)),
+      quota: self.quota.including(rows, cells, bytes),
     }
   }
-  check_state(self.limits, self.max_rows, rows, cells, bytes)
+  self.quota.check(rows, cells, bytes)
   { ..self, state: ReadOnlyArray::from_array(state), }
 }
 
