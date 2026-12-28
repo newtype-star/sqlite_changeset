@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
-  <title>SQLite Session Inspector</title>
+  <title>SQLite Session Inspector · Offline workbench</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="inspector.css">
   <script defer src="engine.js"></script>
@@ -36,7 +36,8 @@
       <div class="toolbar line">
         <fieldset id="operation">
           <legend class="sr">Operation</legend>
-          <label><input type="radio" name="mode" value="inspect" checked>Inspect</label>
+          <label><input type="radio" name="mode" value="workbench" checked>Workbench</label>
+          <label><input type="radio" name="mode" value="inspect">Inspect</label>
           <label><input type="radio" name="mode" value="sequence">Changegroup</label>
           <label><input type="radio" name="mode" value="merge">Three-way merge</label>
         </fieldset>
@@ -47,19 +48,36 @@
       </div>
       <div class="layout">
         <section class="inputs" aria-labelledby="source-heading">
-          <h2 id="source-heading">Session input</h2>
+          <div class="line">
+            <h2 id="source-heading" tabindex="-1">Session input</h2>
+            <div class="format">
+              <label for="format">Format</label>
+              <select id="format">
+                <option value="auto">Auto</option>
+                <option value="T">T</option>
+                <option value="P">P</option>
+              </select>
+            </div>
+          </div>
           <p id="hint"></p>
+          <a class="jump" href="#result">View results ↓</a>
           <div id="sources"></div>
           <details>
             <summary>File formats &amp; limits</summary>
             <p>Use <code>.changeset</code>, <code>.patchset</code> or <code>.bin</code> for raw bytes. For UTF-8 hex, use <code>.hex</code>, <code>.txt</code> or a <code>0x</code> prefix. Spaces and line breaks are optional.</p>
-            <p>Enter <code>0x</code> for an empty changeset. When combining two inputs, an empty input takes the format of the other.</p>
-            <p>Each preview accepts up to 64 KiB of binary data or 256 KiB of hex text representing up to 64 KiB. Limits apply per input to 32 groups, 64 columns, 128 changes and 2,048 cell slots.</p>
+            <p>In Auto, <code>0x</code> inherits the other side’s format. Two empty inputs default to T. Empty <code>.patchset</code> and <code>.changeset</code> files declare their format. Use T or P to require one format throughout.</p>
+            <p>Per branch · 64 KiB binary or 256 KiB hex text, 32 groups, 64 columns, 128 changes and 2,048 slots. Inspect, both net diffs together and each export allow twice these limits, with 64 columns.</p>
+          </details>
+          <details id="schema">
+            <summary>Baseline JSON format</summary>
+            <p>Use UTF-8, up to 1 MiB. The shape is <code>[1, [table, …]]</code>. Each table is <code>[nameHex, pkHex, collations, notNull, integerPk, rows]</code>. Use a BINARY, NOCASE or RTRIM entry for each column. List required columns by zero-based index. Set <code>integerPk</code> only for a rowid alias.</p>
+            <p>Use tagged cells for NULL <code>["n"]</code>, integer <code>["i","-7"]</code>, REAL bits <code>["r","8000000000000000"]</code>, text <code>["t","41"]</code> or blob <code>["b",""]</code>. The state limit is 32 tables, 64 columns, 512 rows, 8,192 slots and 256 KiB of encoded data.</p>
           </details>
         </section>
         <section id="result" tabindex="-1" aria-labelledby="result-heading">
           <div class="line">
             <h2 id="result-heading">Decoded changes</h2>
+            <a class="jump" href="#source-heading">Edit inputs ↑</a>
             <div id="resolution" hidden>
               <label for="policy">Conflict policy</label>
               <select id="policy">

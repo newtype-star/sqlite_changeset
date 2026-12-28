@@ -2,9 +2,19 @@
 package "newtype-star/inspector"
 
 // Values
+pub fn combine_inputs(Bytes, Bytes, String, String) -> String
+
 pub fn combine_sessions(Bytes, Bytes, String) -> String
 
+pub fn forget_workbench() -> Unit
+
+pub fn inspect_input(Bytes, String, Bool) -> String
+
 pub fn inspect_session(Bytes) -> String
+
+pub fn open_workbench(Int32, String, Bytes, Bytes, String) -> String
+
+pub fn resolve_workbench(Int32, String) -> String
 
 // Errors
 
