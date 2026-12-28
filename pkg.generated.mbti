@@ -156,6 +156,7 @@ pub fn Changegroup::encode(Self) -> Bytes raise SessionError
 pub fn Changegroup::new(limits? : Limits) -> Self
 pub fn Changegroup::output(Self) -> Batch
 pub fn Changegroup::stats(Self) -> ChangegroupStats
+pub fn Changegroup::with_schema(Snapshot, limits? : Limits) -> Self
 pub impl Show for Changegroup
 
 #derive(Eq, @debug.Debug)

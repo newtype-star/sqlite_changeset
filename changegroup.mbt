@@ -39,6 +39,7 @@ priv struct GroupTable {
   columns : Array[Int32]
   index : Map[Bytes, Int32]
   rows : Map[Int32, GroupRow]
+  logical : RowTree[ReadOnlyArray[Cell]]
 }
 
 ///|
@@ -47,6 +48,7 @@ priv struct GroupTable {
 #derive(Eq, @debug.Debug)
 struct Changegroup {
   limits : Limits
+  schemas : Map[Bytes, ImageSchema]?
   tables : Map[Bytes, GroupTable]
   mut format : Format?
   mut counts : ChangegroupStats
@@ -67,6 +69,7 @@ pub impl Show for Changegroup with fn output(self, logger) {
 pub fn Changegroup::new(limits~ : Limits = Limits::default()) -> Changegroup {
   {
     limits,
+    schemas: None,
     tables: Map([]),
     format: None,
     counts: {
@@ -288,6 +291,7 @@ priv struct GroupEdit {
   table : GroupTable
   index : GroupDelta[Bytes, Int32]
   rows : GroupDelta[Int32, GroupRow]
+  mut logical : RowTree[ReadOnlyArray[Cell]]
   mut extra_records : Int32
 }
 
@@ -302,10 +306,12 @@ fn GroupEdit::new(previous : GroupTable?, input : Table) -> GroupEdit {
         columns: input.pk_columns(),
         index: Map([]),
         rows: Map([]),
+        logical: Empty,
       }
   }
   {
     table,
+    logical: table.logical,
     extra_records: 0,
     index: {
       base: table.index,
@@ -345,6 +351,18 @@ fn Changegroup::accumulate(
   let mut cancellations = before.cancellations
   for table_index, input in batch.tables {
     let name = fold_name(input.raw_name)
+    let schema = match self.schemas {
+      None => None
+      Some(schemas) => {
+        guard schemas.get(name) is Some(s) else {
+          raise session_error(SchemaMismatch, table_index~)
+        }
+        if first_pk_mismatch(input.pk, s.pk) is Some(col) {
+          raise session_error(SchemaMismatch, table_index~, column_index=col)
+        }
+        Some(s)
+      }
+    }
     let edit = edits.get_or_init(name, () => {
       GroupEdit::new(self.tables.get(name), input)
     })
@@ -352,10 +370,31 @@ fn Changegroup::accumulate(
       raise session_error(SchemaMismatch, table_index~, column_index=col)
     }
     for change_index, row in input.changes {
-      if edit.add(input, row.detach(), ordinal, table_index, change_index) {
+      let incoming = row.detach()
+      let cancelled = match schema {
+        Some(s) =>
+          edit.add_scoped(
+            s, input, incoming, ordinal, table_index, change_index,
+          )
+        None =>
+          edit.add(
+            input,
+            incoming,
+            ordinal,
+            table_index,
+            change_index,
+            row_key(input, incoming, columns=edit.table.columns),
+          )
+      }
+      if cancelled {
         cancellations += 1
       }
       ordinal += 1
+    }
+    if schema is Some(s) {
+      s.check_order(edit.logical, table_index, compact=true) catch {
+        e => raise s.group_error(e, table_index, None)
+      }
     }
   }
   // From here on all operations are infallible. Previous row arrays have
@@ -370,7 +409,7 @@ fn Changegroup::accumulate(
     output_changes += edit.extra_records
     edit.index.commit()
     edit.rows.commit()
-    self.tables[name] = edit.table
+    self.tables[name] = { ..edit.table, logical: edit.logical, }
     if !edit.table.rows.is_empty() {
       output_tables += 1
       output_changes += edit.table.rows.length()
@@ -398,9 +437,9 @@ fn GroupEdit::add(
   ordinal : Int32,
   table_index : Int32,
   change_index : Int32,
+  key : Bytes,
 ) -> Bool raise SessionError {
   let columns = self.table.columns
-  let key = row_key(table, incoming, columns~)
   let (id, prior) = match self.index.get(key) {
     Some(found) => (found, self.rows.get(found))
     None => (ordinal, None)

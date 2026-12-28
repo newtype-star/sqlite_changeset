@@ -12,6 +12,8 @@ pub(all) enum ConflictPolicy {
 /// The first operation is local. UpdateUpdateColumn and
 /// ConvergentUpdateColumn describe a single column. DisjointUpdateAutoMerged
 /// describes two nonempty updates whose write masks do not intersect.
+/// Snapshot reconciliation also records it for the independent combination
+/// of a one-sided key representation change and the other side's non-key edit.
 #derive(Eq, @debug.Debug)
 pub(all) enum ConflictKind {
   InsertInsert

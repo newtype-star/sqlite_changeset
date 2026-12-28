@@ -33,7 +33,7 @@ pub fn TableImage::new(
 ///|
 /// columns is in physical order. order and compact address the same key
 /// in its declaration order in a full row and a compact delete respectively.
-#derive(Eq)
+#derive(Eq, @debug.Debug)
 priv struct ImageSchema {
   raw_name : Bytes
   pk : Bytes
@@ -192,11 +192,12 @@ fn ImageSchema::compare_key(
   b : ArrayView[Cell],
   ti : Int32,
   compact~ : Bool = false,
+  other_compact~ : Bool = false,
 ) -> Int32 raise ReplayError {
   for i, col in self.order {
     let d = self.compare_cell(
       a[if compact { self.compact[i] } else { col }],
-      b[col],
+      b[if other_compact { self.compact[i] } else { col }],
       ti,
       col,
     )

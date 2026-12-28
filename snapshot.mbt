@@ -141,13 +141,14 @@ fn ImageSchema::check_order(
   self : ImageSchema,
   tree : RowTree[ReadOnlyArray[Cell]],
   ti : Int32,
+  compact~ : Bool = false,
 ) -> Unit raise ReplayError {
   guard self.custom_key is Some(col) else { return }
   fn before(
     a : ReadOnlyArray[Cell],
     b : ReadOnlyArray[Cell],
   ) -> Unit raise ReplayError {
-    if self.compare_key(a[:], b[:], ti) >= 0 {
+    if self.compare_key(a[:], b[:], ti, compact~, other_compact=compact) >= 0 {
       raise InvalidCollation(table_index=ti, column_index=col)
     }
   }
