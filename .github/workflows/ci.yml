@@ -55,8 +55,8 @@ jobs:
           # Same archive layout and bundling as https://cli.moonbitlang.com/install/unix.sh
           host=https://cli.moonbitlang.com
           version=1.0.0-rc3%2B59b6157b9
-          curl -fsSL --retry 3 "$host/binaries/$version/moonbit-linux-x86_64.tar.gz" -o sdk.tar.gz
-          curl -fsSL --retry 3 "$host/cores/core-$version.tar.gz" -o core.tar.gz
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 "$host/binaries/$version/moonbit-linux-x86_64.tar.gz" -o sdk.tar.gz
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 "$host/cores/core-$version.tar.gz" -o core.tar.gz
           sha256sum --check <<'SHA256'
           578dae6dfa7abb5d2a3e7c5072457daeacfeb0ae025623a987a576d43cc10e74  sdk.tar.gz
           29b5deb23d0deee17dfac59f71a68e74df41d5c6fc3a94a8029a50404c88c5e8  core.tar.gz
@@ -160,7 +160,7 @@ jobs:
         run: |
           (
             cd "$RUNNER_TEMP"
-            curl -fsSL --retry 3 https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip -o sqlite.zip
+            curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip -o sqlite.zip
             echo '1e71ddf93849c6a6ecf58b827c0692073d2dd7ee40196158068f7b29f422e87d  sqlite.zip' | sha256sum --check
             unzip -q sqlite.zip 'sqlite-amalgamation-3530400/sqlite3.[ch]'
           )
