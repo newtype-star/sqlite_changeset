@@ -116,7 +116,11 @@ const replay = [
     'selecting a local column retains an independent remote write'],
   ['export a tentative decision', 'reconcile.mbt',
     'let from_base = if pending == 0', 'let from_base = if pending >= 0',
-    'selecting a local column retains an independent remote write']
+    'selecting a local column retains an independent remote write'],
+  ['send a local fixup to the common baseline', 'reconcile.mbt',
+    'Some(self.diff(preview, format=lhs.format, limits~))',
+    'Some(local_state.diff(preview, format=lhs.format, limits~))',
+    'mixed choices use net T coordinates, preserve independent cells and isolate outputs']
 ]
 
 function test(witness) {
