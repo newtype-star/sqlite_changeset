@@ -157,11 +157,18 @@ fn ImageTable::differences(
       session_error(
         SchemaMismatch,
         table_index=ti,
-        column_index?=first_pk_mismatch(schema.pk, target.schema.pk),
+        column_index?=if schema.raw_name == target.schema.raw_name {
+          first_pk_mismatch(schema.pk, target.schema.pk)
+        } else {
+          None
+        },
       ),
     )
   }
   schema.check_order(self.rows, ti)
+  if physical_equal(self.rows, target.rows) {
+    return
+  }
   schema.check_order(target.rows, ti)
   // The two input trees can each be ordered while their union is not.
   // Check both representatives of each changed key against the preceding

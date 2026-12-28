@@ -234,6 +234,112 @@ test "pending union can grow past quota but a completed choice must fit the base
 }
 
 ///|
+/// Each branch is ordered in isolation. Cross-check their union before a
+/// decision can hide the violation by dropping one of the participating keys.
+fn reject_branch_order(base : Snapshot, lhs : Batch, rhs : Batch) -> Unit raise {
+  let choices : Array[@sqlite_changeset.Decision] = [
+    KeepBase,
+    Pending,
+    Local,
+    Remote,
+  ]
+  for (l, r) in [(lhs, rhs), (rhs, lhs)] {
+    for choice in choices {
+      let mut asked = false
+      let err = replay_error(() => {
+        base.reconcile(l, r, decide=(_, _) => {
+          asked = true
+          choice
+        })
+      })
+      assert_eq(err, InvalidCollation(table_index=1, column_index=0))
+      assert_false(asked)
+    }
+  }
+}
+
+///|
+test "reconcile rejects both orientations of a bridge across branch keys" {
+  let first = TableImage::new(cg_table([], name=b"a"))
+  let h = cg_table([], pk=b"\x01")
+  let bridge = Collation::custom((x, y) => {
+    if x == b"b" || y == b"b" {
+      0
+    } else {
+      x.lexical_compare(y)
+    }
+  })
+  let empty = Snapshot::new([
+    first,
+    TableImage::new(h, collations=[(0, bridge)]),
+  ])
+  let a = branch_log(Insert([Text(b"a")]), pk=h.pk)
+  let b = branch_log(Insert([Text(b"b")]), pk=h.pk)
+  let c = branch_log(Insert([Text(b"c")]), pk=h.pk)
+  reject_branch_order(empty, a.concat(c), b)
+  // a < b < c, but a = c. Looking up c to remove a would miss it under b.
+  let collapsed = Collation::custom((x, y) => {
+    if (x == b"a" && y == b"c") || (x == b"c" && y == b"a") {
+      0
+    } else {
+      x.lexical_compare(y)
+    }
+  })
+  let base = Snapshot::new([
+    first,
+    TableImage::new(h, rows=[[Text(b"b")]], collations=[(0, collapsed)]),
+  ])
+  reject_branch_order(base, a, c)
+}
+
+///|
+test "a strict five-key cycle cannot conceal the competing insert at e" {
+  // a < b < c < d < e, except d and e both precede a.
+  let cycle = Collation::custom((x, y) => {
+    if x == b"a" && (y == b"d" || y == b"e") {
+      1
+    } else if y == b"a" && (x == b"d" || x == b"e") {
+      -1
+    } else {
+      x.lexical_compare(y)
+    }
+  })
+  let base = Snapshot::new([
+    TableImage::new(cg_table([], name=b"a")),
+    TableImage::new(cg_table([]), collations=[(0, cycle)], rows=[
+      [Text(b"b"), Null, Null],
+      [Text(b"c"), Null, Null],
+    ]),
+  ])
+  fn branch(k : Bytes, n : Int64) -> Batch {
+    cg_batch([
+      cg_row(Insert([Text(k[:]), Null, Null])),
+      cg_row(Insert([Text(b"e"), Integer(n), Null])),
+    ])
+  }
+  reject_branch_order(base, branch(b"d", 2), branch(b"a", 1))
+}
+
+///|
+test "reconcile never debits a row missing from the actual search path" {
+  let mut rule = Collation::nocase()
+  let custom = Collation::custom((a, b) => rule.compare(a, b))
+  let h = cg_table([], pk=b"\x01")
+  let base = Snapshot::new([TableImage::new(h, collations=[(0, custom)])])
+  let a = branch_log(Insert([Text(b"a")]), pk=h.pk)
+  let b = branch_log(Insert([Text(b"A")]), pk=h.pk)
+  let err = replay_error(() => {
+    base.reconcile(a, b, decide=(_, _) => {
+      // Break the comparator after the union audit but before rows.edit.
+      rule = Collation::binary()
+      KeepBase
+    })
+  })
+  assert_eq(err, InvalidCollation(table_index=0, column_index=0))
+  assert_eq(base.tables()[0].rows, [])
+}
+
+///|
 test "joint input and net budgets are separate, structural errors name their branch" {
   let row = [Cell::Integer(1), Null, Null]
   let b = Snapshot::new([TableImage::new(cg_table([]), rows=[row])])

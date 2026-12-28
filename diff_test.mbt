@@ -70,6 +70,16 @@ test "diff checks exact schema but only the requested output budget" {
     assert_eq(e.code(), SchemaMismatch)
     assert_not_eq(small, target)
   }
+  for (name, column) in [(b"t", Some(0)), (b"other", None)] {
+    let other = cg_table([], name~, pk=b"\x00\x01\x00")
+    let target = Snapshot::new([TableImage::new(other)])
+    let err = replay_error(() => small.diff(target))
+    guard err is Invalid(e) else { fail("schema mismatch") }
+    assert_eq(
+      (e.code(), e.table_index(), e.column_index()),
+      (SchemaMismatch, Some(0), column),
+    )
+  }
   let p = branch_log(PatchDelete([Integer(1)]), format=Patchset)
   let size = p.encode().length()
   let exact = Limits::new(

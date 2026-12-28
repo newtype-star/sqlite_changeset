@@ -291,7 +291,7 @@ fn[K : Hash + Eq, V] GroupDelta::commit(self : GroupDelta[K, V]) -> Unit {
 priv struct GroupEdit {
   table : GroupTable
   schema : ImageSchema?
-  first_group : Int32
+  mut first_group : Int32?
   index : GroupDelta[Bytes, Int32]
   rows : GroupDelta[Int32, GroupRow]
   mut logical : RowTree[GroupLocator]
@@ -303,7 +303,6 @@ fn GroupEdit::new(
   previous : GroupTable?,
   input : Table,
   schema : ImageSchema?,
-  first_group : Int32,
 ) -> GroupEdit {
   let table = match previous {
     Some(t) => t
@@ -320,7 +319,7 @@ fn GroupEdit::new(
   {
     table,
     schema,
-    first_group,
+    first_group: None,
     logical: table.logical,
     extra_records: 0,
     index: {
@@ -374,10 +373,13 @@ fn Changegroup::accumulate(
       }
     }
     let edit = edits.get_or_init(name, () => {
-      GroupEdit::new(self.tables.get(name), input, schema, table_index)
+      GroupEdit::new(self.tables.get(name), input, schema)
     })
     if first_pk_mismatch(input.pk, edit.table.pk) is Some(col) {
       raise session_error(SchemaMismatch, table_index~, column_index=col)
+    }
+    if edit.first_group is None && !input.changes.is_empty() {
+      edit.first_group = Some(table_index)
     }
     for change_index, row in input.changes {
       let incoming = row.detach()
@@ -405,9 +407,9 @@ fn Changegroup::accumulate(
   // Repeated groups may address just one table. Audit each final root
   // exactly once, while every staged edit can still be discarded.
   for _, edit in edits {
-    if edit.schema is Some(s) {
-      s.audit(edit.logical, edit.first_group, item => item.key, compact=true) catch {
-        e => raise s.group_error(e, edit.first_group, None)
+    if edit.schema is Some(s) && edit.first_group is Some(ti) {
+      s.audit(edit.logical, ti, item => item.key, compact=true) catch {
+        e => raise s.group_error(e, ti, None)
       }
     }
   }

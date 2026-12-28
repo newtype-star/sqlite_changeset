@@ -172,7 +172,10 @@ test "custom checks reject asymmetric signs, non-reflexive and cyclic keys" {
   let s = Snapshot::new([TableImage::new(h, rows~, collations=[(0, custom)])])
   let unchanged = s.tables()
   reverse = true
-  let err = replay_error(() => s.apply(Batch::new(Changeset, [])))
+  // An integer insert changes the root without comparing the existing TEXTs.
+  let err = replay_error(() => {
+    s.apply(branch_log(Insert([Integer(1)]), pk=h.pk))
+  })
   assert_eq(err, InvalidCollation(table_index=0, column_index=0))
   assert_eq(s.tables(), unchanged)
 }
@@ -243,9 +246,11 @@ test "image quotas charge empty headers and exact all-insert images across table
 }
 
 ///|
-test "commit and shared-root diff recheck even a single custom key" {
+test "shared-root diff checks a single custom key once and replay skips unchanged roots" {
   let mut invalid = false
+  let mut calls = 0
   let dynamic = Collation::custom((a, b) => {
+    calls += 1
     if invalid {
       1
     } else {
@@ -259,10 +264,55 @@ test "commit and shared-root diff recheck even a single custom key" {
       (1, dynamic),
     ]),
   ])
+  calls = 0
+  assert_eq(s.diff(s).tables, [])
+  assert_eq(calls, 1)
+  calls = 0
+  assert_eq(s.apply(Batch::new(Changeset, [])).snapshot, s)
+  let add = branch_log(Insert([Integer(1), Integer(2)]), pk=h.pk)
+  assert_eq(s.apply(add, filter=_ => false).filtered, 1)
+  assert_eq(calls, 0)
   invalid = true
   let err = replay_error(() => s.diff(s))
   assert_eq(err, InvalidCollation(table_index=0, column_index=1))
-  assert_eq(replay_error(() => s.apply(Batch::new(Changeset, []))), err)
+  assert_eq(replay_error(() => s.apply(add)), err)
+}
+
+///|
+test "a broken custom prefix takes precedence over an ordered tie-break column" {
+  let broken = Collation::custom((a, b) => {
+    if (a == b"a" && b == b"c") || (a == b"c" && b == b"a") {
+      0
+    } else {
+      a.lexical_compare(b)
+    }
+  })
+  let h = cg_table([], pk=b"\x00\x02\x01")
+  let t = TableImage::new(
+    h,
+    collations=[
+      (1, Collation::custom((a, b) => a.lexical_compare(b))),
+      (2, broken),
+    ],
+    rows=[
+      [Null, Text(b"z"), Text(b"a")],
+      [Null, Text(b"m"), Text(b"b")],
+      [Null, Text(b"a"), Text(b"c")],
+    ],
+  )
+  assert_eq(
+    replay_error(() => Snapshot::new([t])),
+    InvalidCollation(table_index=0, column_index=2),
+  )
+  let group = @sqlite_changeset.Changegroup::with_schema(
+    Snapshot::new([TableImage::new(h, collations=t.collations)]),
+  )
+  let input = { ..h, changes: t.rows.map(row => cg_row(Insert(row))), }
+  let e = cg_reject(group, Batch::new(Changeset, [h, input]))
+  assert_eq(
+    (e.code(), e.table_index(), e.column_index()),
+    (InvalidKey, Some(1), Some(2)),
+  )
 }
 
 ///|

@@ -96,8 +96,10 @@ pub fn Cell::detach(self : Cell) -> Cell {
 }
 
 ///|
-/// PatchDelete stores keys in physical column order. PatchUpdate is one
-/// full-width record with key values and the changed non-key columns.
+/// For Update, supply two full-width arrays. Put keys in old and leave
+/// their new slots Undefined. PatchUpdate has one full-width array with
+/// keys and changed non-keys. PatchDelete has only the K key values in
+/// physical column order, regardless of their declaration order.
 #derive(Eq, @debug.Debug)
 pub(all) enum Op {
   Insert(Array[Cell])

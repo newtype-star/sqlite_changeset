@@ -352,13 +352,19 @@ fn ReplayPass::group(
 fn Snapshot::commit(
   self : Snapshot,
   state : Array[ImageTable],
+  groups? : Array[Int32],
   pending~ : Bool = false,
 ) -> Snapshot raise ReplayError {
   let mut rows = 0L
   let mut cells = 0L
   let mut bytes = 0L
-  for ti, t in state {
-    t.schema.check_order(t.rows, ti)
+  for i, t in state {
+    if !physical_equal(t.rows, self.state[i].rows) {
+      // Replay reports the last group that changed this root. A merged
+      // preview has no single input log and uses canonical table order.
+      let ti = if groups is Some(indices) { indices[i] } else { i }
+      t.schema.check_order(t.rows, ti)
+    }
     let n = t.rows.size().to_int64()
     rows += n
     cells += n * t.schema.pk.length().to_int64()
@@ -399,6 +405,7 @@ fn Snapshot::replay(
     conflicts: 0,
   }
   let state = self.state[:].to_owned()
+  let groups = Array::make(state.length(), 0)
   let mut last = None
   let mut selected = true
   for ti, group in batch.tables {
@@ -426,10 +433,14 @@ fn Snapshot::replay(
     guard self.by_name.get(name) is Some(i) else {
       raise Invalid(session_error(SchemaMismatch, table_index=ti))
     }
+    let previous = state[i].rows
     state[i] = pass.group(state[i], group, ti)
+    if !physical_equal(state[i].rows, previous) {
+      groups[i] = ti
+    }
   }
   {
-    snapshot: self.commit(state),
+    snapshot: self.commit(state, groups~),
     inserts: pass.inserts,
     updates: pass.updates,
     deletes: pass.deletes,

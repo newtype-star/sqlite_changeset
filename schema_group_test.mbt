@@ -161,7 +161,12 @@ test "schema group checks custom key order and does not commit a broken index" {
   let empty = Snapshot::new([TableImage::new(h, collations=[(0, cycle)])])
   let cyclic = @sqlite_changeset.Changegroup::with_schema(empty)
   let attempt = a.concat(b).concat(branch_log(Insert([Text(b"c")]), pk=h.pk))
-  assert_eq(cg_reject(cyclic, attempt).code(), InvalidKey)
+  let with_empty = Batch::new(Changeset, [h, h]).concat(attempt)
+  let err = cg_reject(cyclic, with_empty)
+  assert_eq(
+    (err.code(), err.table_index(), err.change_index()),
+    (InvalidKey, Some(2), None),
+  )
   assert_eq(cyclic.output().tables, [])
 }
 

@@ -223,6 +223,11 @@ fn Decisions::table(
     return left_state
   }
   let schema = left_state.schema
+  // Each branch was checked against the base. Check their union before
+  // any choice can hide a bridging key or a cycle in the merged order.
+  if schema.custom_key is Some(_) {
+    left_state.differences(remote, ti, (_, _) => ())
+  }
   let mut rows = left_state.rows
   let mut bytes = left_state.bytes
   let mut i = 0
@@ -244,15 +249,28 @@ fn Decisions::table(
       }
     }
     if chosen != prior {
-      if prior is Some(old) {
-        bytes -= image_row_bytes(old[:])
-      }
-      if chosen is Some(row) {
-        bytes += image_row_bytes(row[:])
-      }
       rows = rows.edit(
         row => schema.compare_key(key[:], row[:], ti),
-        _ => chosen,
+        current => {
+          // The tree search must agree with the merge cursor, even if a
+          // callback changed the ordering after the cross-branch audit.
+          if current != prior {
+            raise InvalidCollation(
+              table_index=ti,
+              column_index=schema.suspect_column(
+                current.unwrap_or(key),
+                prior.unwrap_or(key),
+              ),
+            )
+          }
+          if current is Some(old) {
+            bytes -= image_row_bytes(old[:])
+          }
+          if chosen is Some(row) {
+            bytes += image_row_bytes(row[:])
+          }
+          chosen
+        },
         ambiguous?=schema.ambiguity(ti),
       )
     }
@@ -272,8 +290,9 @@ fn branch_validation(err : SessionError, remote : Bool) -> ReplayError {
 /// Strictly replay both same-format inputs from the common baseline.
 /// T asserts storage-exact old values, P has only logical key locators.
 /// decide receives the raw table name and coordinates in the net T diffs.
-/// Pending previews may span the union of all three images. A fully
-/// decided state must fit the original quotas before from_base is emitted.
+/// A pending preview can carry wider quotas for display only. Do not use
+/// it as a baseline or diff target until all choices fit the original
+/// quotas and from_base is present.
 pub fn Snapshot::reconcile(
   self : Snapshot,
   lhs : Batch,

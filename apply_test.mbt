@@ -1,4 +1,46 @@
 ///|
+test "commit diagnostics follow selected groups that changed the tree" {
+  let cycle = Collation::custom((x, y) => {
+    if x == b"a" && y == b"c" {
+      1
+    } else if x == b"c" && y == b"a" {
+      -1
+    } else {
+      x.lexical_compare(y)
+    }
+  })
+  let z = cg_table([], name=b"z", pk=b"\x01")
+  let image = TableImage::new(z, rows=[[Text(b"a")], [Text(b"b")]], collations=[
+    (0, cycle),
+  ])
+  let base = Snapshot::new([image, TableImage::new(cg_table([], name=b"a"))])
+  let add = { ..z, changes: [cg_row(Insert([Text(b"c")]))], }
+  let log = Batch::new(Changeset, [add])
+  let empty = Batch::new(Changeset, [])
+  let expected : ReplayError = InvalidCollation(table_index=0, column_index=0)
+  assert_eq(replay_error(() => base.apply(log)), expected)
+  assert_eq(replay_error(() => base.invert(log)), expected)
+  assert_eq(
+    replay_error(() => base.reconcile(log, empty)),
+    OnBranch(remote=false, cause=expected),
+  )
+  assert_eq(
+    replay_error(() => base.reconcile(empty, log)),
+    OnBranch(remote=true, cause=expected),
+  )
+  let single = Snapshot::new([image])
+  let skip = { ..add, raw_name: b"skip", }
+  // The first group is filtered out, the next is empty, and the final
+  // duplicate INSERT is omitted. Only group 2 changed the root.
+  let filtered = Batch::new(Changeset, [skip, z, add, add])
+  let err = replay_error(() => {
+    single.apply(filtered, filter=name => name == b"z", on_conflict=_ => Omit)
+  })
+  assert_eq(err, InvalidCollation(table_index=2, column_index=0))
+  assert_eq(single.tables()[0].rows, image.rows)
+}
+
+///|
 test "filter skips empty groups and interleaves callbacks with each selected segment" {
   let base = Snapshot::new([TableImage::new(cg_table([]))])
   let dup = cg_row(Insert([Integer(1), Text(b"v"), Null]))

@@ -7,7 +7,7 @@ priv struct ImageTable {
 
 ///|
 /// An immutable collection of tables. The index and quotas do not enter
-/// equality. Derived snapshots retain the construction limits.
+/// equality. Only a pending reconciliation preview may widen the limits.
 struct Snapshot {
   state : ReadOnlyArray[ImageTable]
   by_name : Map[Bytes, Int32]
@@ -172,24 +172,47 @@ fn ImageSchema::require_before(
   b : ReadOnlyArray[Cell],
   ti : Int32,
   compact~ : Bool = false,
+  via? : ReadOnlyArray[Cell],
 ) -> Unit raise ReplayError {
   if self.compare_key(a[:], b[:], ti, compact~, other_compact=compact) >= 0 {
     raise InvalidCollation(
       table_index=ti,
-      column_index=self.suspect_column(a, b, compact~),
+      column_index=self.suspect_column(a, b, compact~, via?),
     )
   }
 }
 
 ///|
-/// Two stored rows allegedly share a locator. Identify the custom rule
-/// separating those rows, even when other custom columns precede it.
+/// On a failed triple, prefer evidence of a broken preorder over the
+/// column breaking the tie between the endpoints.
 fn ImageSchema::suspect_column(
   self : ImageSchema,
   a : ReadOnlyArray[Cell],
   b : ReadOnlyArray[Cell],
   compact~ : Bool = false,
+  via? : ReadOnlyArray[Cell],
 ) -> Int32 {
+  if via is Some(mid) {
+    for i, c in self.order {
+      let index = if compact { self.compact[i] } else { c }
+      let rule = self.rules[c]
+      if rule is Custom(_, _) &&
+        a[index] is Text(x) &&
+        mid[index] is Text(y) &&
+        b[index] is Text(z) {
+        let xy = rule.compare(x, y)
+        let yz = rule.compare(y, z)
+        let xz = rule.compare(x, z)
+        // Equal values must compare alike to a third value. Two strict
+        // steps in the same direction must have that same strict sign.
+        if (xy == 0 && xz != yz) ||
+          (yz == 0 && xz != xy) ||
+          (xy == yz && xz != xy) {
+          return c
+        }
+      }
+    }
+  }
   let mut suspect = self.custom_key.unwrap()
   for i, c in self.order {
     let index = if compact { self.compact[i] } else { c }
@@ -267,7 +290,7 @@ fn[T] ImageSchema::audit(
         before(a, row)
       }
       if older is Some(a) {
-        before(a, row)
+        self.require_before(a, row, ti, compact~, via?=prev)
       }
       older = prev
       prev = Some(row)
