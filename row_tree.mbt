@@ -151,6 +151,18 @@ fn[T] pop_first(x : T, l : RowTree[T], r : RowTree[T]) -> (T, RowTree[T]) {
 }
 
 ///|
+fn[T] RowTree::edge(self : RowTree[T], maximum : Bool) -> T? {
+  let mut cursor = self
+  while cursor is Node(x, _, l, r) {
+    cursor = if maximum { r } else { l }
+    if cursor is Empty {
+      return Some(x)
+    }
+  }
+  None
+}
+
+///|
 /// One descent finds the old value and supplies it to the edit. Commit by
 /// copying only the search path. A matching key takes the entire new row,
 /// including the key's storage representation.
@@ -158,6 +170,7 @@ fn[T] RowTree::edit(
   self : RowTree[T],
   compare : (T) -> Int32 raise?,
   update : (T?) -> T? raise?,
+  ambiguous? : (T, T) -> Unit raise?,
 ) -> RowTree[T] raise? {
   guard self is Node(x, _, l, r) else {
     return match update(None) {
@@ -167,18 +180,28 @@ fn[T] RowTree::edit(
   }
   let d = compare(x)
   if d < 0 {
-    let next = l.edit(compare, update)
+    let next = l.edit(compare, update, ambiguous?)
     if physical_equal(l, next) {
       return self
     }
     return row_balance(x, next, r)
   }
   if d > 0 {
-    let next = r.edit(compare, update)
+    let next = r.edit(compare, update, ambiguous?)
     if physical_equal(r, next) {
       return self
     }
     return row_balance(x, l, next)
+  }
+  // With a user comparison, an incoming alias must match only this key.
+  // Any boundary outside these children was compared during the descent.
+  if ambiguous is Some(reject) {
+    if l.edge(true) is Some(prev) && compare(prev) <= 0 {
+      reject(prev, x)
+    }
+    if r.edge(false) is Some(next) && compare(next) >= 0 {
+      reject(x, next)
+    }
   }
   match update(Some(x)) {
     Some(y) => if physical_equal(x, y) { self } else { row_node(y, l, r) }

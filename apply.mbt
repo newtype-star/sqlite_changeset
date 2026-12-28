@@ -328,16 +328,20 @@ fn ReplayPass::group(
         continue
       }
     }
-    rows = rows.edit(row => schema.compare_key(key, row[:], ti, compact~), current => {
-      let next = self.write(schema, ti, ri, change, current, rowid)
-      if current is Some(before) {
-        bytes -= image_row_bytes(before[:])
-      }
-      if next is Some(after) {
-        bytes += image_row_bytes(after[:])
-      }
-      next
-    })
+    rows = rows.edit(
+      row => schema.compare_key(key, row[:], ti, compact~),
+      current => {
+        let next = self.write(schema, ti, ri, change, current, rowid)
+        if current is Some(before) {
+          bytes -= image_row_bytes(before[:])
+        }
+        if next is Some(after) {
+          bytes += image_row_bytes(after[:])
+        }
+        next
+      },
+      ambiguous?=schema.ambiguity(ti),
+    )
   }
   { schema, rows, bytes, }
 }

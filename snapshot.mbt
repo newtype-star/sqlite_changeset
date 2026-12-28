@@ -164,6 +164,64 @@ fn ImageSchema::check_order(
 }
 
 ///|
+/// Check one strict inequality. The column whose comparison first
+/// disagrees is more useful than the first custom column in the schema.
+fn ImageSchema::require_before(
+  self : ImageSchema,
+  a : ReadOnlyArray[Cell],
+  b : ReadOnlyArray[Cell],
+  ti : Int32,
+  compact~ : Bool = false,
+) -> Unit raise ReplayError {
+  if self.compare_key(a[:], b[:], ti, compact~, other_compact=compact) >= 0 {
+    raise InvalidCollation(
+      table_index=ti,
+      column_index=self.suspect_column(a, b, compact~),
+    )
+  }
+}
+
+///|
+/// Two stored rows allegedly share a locator. Identify the custom rule
+/// separating those rows, even when other custom columns precede it.
+fn ImageSchema::suspect_column(
+  self : ImageSchema,
+  a : ReadOnlyArray[Cell],
+  b : ReadOnlyArray[Cell],
+  compact~ : Bool = false,
+) -> Int32 {
+  let mut suspect = self.custom_key.unwrap()
+  for i, c in self.order {
+    let index = if compact { self.compact[i] } else { c }
+    if self.rules[c] is Custom(_, _) &&
+      a[index] is Text(x) &&
+      b[index] is Text(y) &&
+      x != y {
+      suspect = c
+      if self.rules[c].compare(x, y) != 0 {
+        break
+      }
+    }
+  }
+  suspect
+}
+
+///|
+fn ImageSchema::ambiguity(
+  self : ImageSchema,
+  ti : Int32,
+) -> ((ReadOnlyArray[Cell], ReadOnlyArray[Cell]) -> Unit raise ReplayError)? {
+  self.custom_key.map(_ => {
+    (a, b) => {
+      raise InvalidCollation(
+        table_index=ti,
+        column_index=self.suspect_column(a, b),
+      )
+    }
+  })
+}
+
+///|
 /// A comparison contract cannot be proved for arbitrary callbacks. Audit
 /// all adjacent keys, and also the ends of consecutive triples: a three-key
 /// cycle can otherwise pass every adjacent comparison. Check subtree bounds
@@ -175,26 +233,12 @@ fn[T] ImageSchema::audit(
   project : (T) -> ReadOnlyArray[Cell],
   compact~ : Bool,
 ) -> Unit raise ReplayError {
-  guard self.custom_key is Some(col) else { return }
+  guard self.custom_key is Some(_) else { return }
   fn before(
     a : ReadOnlyArray[Cell],
     b : ReadOnlyArray[Cell],
   ) -> Unit raise ReplayError {
-    let mut suspect = col
-    for i, c in self.order {
-      let index = if compact { self.compact[i] } else { c }
-      let d = self.compare_cell(a[index], b[index], ti, c)
-      if d < 0 {
-        return
-      }
-      if self.rules[c] is Custom(_, _) && a[index] != b[index] {
-        suspect = c
-      }
-      if d > 0 {
-        break
-      }
-    }
-    raise InvalidCollation(table_index=ti, column_index=suspect)
+    self.require_before(a, b, ti, compact~)
   }
   let mut prev : ReadOnlyArray[Cell]? = None
   let mut older : ReadOnlyArray[Cell]? = None

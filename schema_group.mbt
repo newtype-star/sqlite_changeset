@@ -166,6 +166,16 @@ fn GroupEdit::add_scoped(
         Some({ key, token, })
       }
     },
+    ambiguous?=schema.custom_key.map(_ => {
+      (a, b) => {
+        raise session_error(
+          InvalidKey,
+          table_index=ti,
+          change_index=ri,
+          column_index=schema.suspect_column(a.key, b.key, compact=true),
+        )
+      }
+    }),
   )
   cancelled
 }

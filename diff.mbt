@@ -163,6 +163,29 @@ fn ImageTable::differences(
   }
   schema.check_order(self.rows, ti)
   schema.check_order(target.rows, ti)
+  // The two input trees can each be ordered while their union is not.
+  // Check both representatives of each changed key against the preceding
+  // two edits. Shared keys were already checked on both input paths.
+  let mut prev : (ReadOnlyArray[Cell]?, ReadOnlyArray[Cell]?) = (None, None)
+  let mut older = prev
+  fn visit(
+    a : ReadOnlyArray[Cell]?,
+    b : ReadOnlyArray[Cell]?,
+  ) -> Unit raise ReplayError {
+    if schema.custom_key is Some(_) {
+      for pair in [older, prev] {
+        if pair.0 is Some(x) && b is Some(y) {
+          schema.require_before(x, y, ti)
+        }
+        if pair.1 is Some(x) && a is Some(y) {
+          schema.require_before(x, y, ti)
+        }
+      }
+      older = prev
+      prev = (a, b)
+    }
+    emit(a, b)
+  }
   let x = self.rows.walk()
   let y = target.rows.walk()
   while true {
@@ -172,12 +195,12 @@ fn ImageTable::differences(
         let d = schema.compare_key(a[:], b[:], ti)
         if d == 0 {
           if a != b {
-            emit(Some(a), Some(b))
+            visit(Some(a), Some(b))
           }
         } else if d < 0 {
-          emit(Some(a), None)
+          visit(Some(a), None)
         } else {
-          emit(None, Some(b))
+          visit(None, Some(b))
         }
         if d <= 0 {
           x.advance()
@@ -187,11 +210,11 @@ fn ImageTable::differences(
         }
       }
       (Some(Node(a, _, _, _)), _) => {
-        emit(Some(a), None)
+        visit(Some(a), None)
         x.advance()
       }
       (_, Some(Node(b, _, _, _))) => {
-        emit(None, Some(b))
+        visit(None, Some(b))
         y.advance()
       }
       _ => break

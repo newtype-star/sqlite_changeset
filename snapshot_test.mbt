@@ -264,3 +264,100 @@ test "commit and shared-root diff recheck even a single custom key" {
   assert_eq(err, InvalidCollation(table_index=0, column_index=1))
   assert_eq(replay_error(() => s.apply(Batch::new(Changeset, []))), err)
 }
+
+///|
+test "a custom locator cannot bridge two distinct stored keys" {
+  // Each snapshot on its own is ordered. The shared comparison claims
+  // a = b = c, but a < c. Neither lookup nor a replacement is unambiguous.
+  let rule = Collation::custom((x, y) => {
+    if x == b"b" || y == b"b" {
+      0
+    } else {
+      x.lexical_compare(y)
+    }
+  })
+  let h = cg_table([], pk=b"\x01")
+  fn make(
+    rows : Array[Array[Cell]],
+  ) -> Snapshot raise @sqlite_changeset.ReplayError {
+    Snapshot::new([TableImage::new(h, rows~, collations=[(0, rule)])])
+  }
+  let both = make([[Text(b"a")], [Text(b"c")]])
+  let single = make([[Text(b"b")]])
+  let expected : @sqlite_changeset.ReplayError = InvalidCollation(
+    table_index=0,
+    column_index=0,
+  )
+  assert_eq(replay_error(() => both.diff(single)), expected)
+  assert_eq(replay_error(() => single.diff(both)), expected)
+  let ambiguous = branch_log(
+    PatchDelete([Text(b"b")]),
+    format=Patchset,
+    pk=h.pk,
+  )
+  assert_eq(replay_error(() => both.apply(ambiguous)), expected)
+  let group = @sqlite_changeset.Changegroup::with_schema(both)
+  group.add_batch(make([]).diff(both, format=Patchset))
+  let e = cg_reject(group, ambiguous)
+  assert_eq(
+    (e.code(), e.change_index(), e.column_index()),
+    (InvalidKey, Some(0), Some(0)),
+  )
+}
+
+///|
+test "a three-key custom cycle spanning two ordered images fails before export" {
+  let rule = Collation::custom((a, b) => {
+    if a == b {
+      0
+    } else if (a[0].to_int() + 1) % 3 == b[0].to_int() % 3 {
+      -1
+    } else {
+      1
+    }
+  })
+  let h = cg_table([], pk=b"\x01")
+  let before = Snapshot::new([
+    TableImage::new(h, rows=[[Text(b"a")], [Text(b"b")]], collations=[(0, rule)]),
+  ])
+  let after = Snapshot::new([
+    TableImage::new(h, rows=[[Text(b"c")]], collations=[(0, rule)]),
+  ])
+  let e = replay_error(() => before.diff(after, format=Patchset))
+  assert_eq(e, InvalidCollation(table_index=0, column_index=0))
+}
+
+///|
+test "ambiguous lookups report the offending custom column in physical coordinates" {
+  let h = cg_table([], pk=b"\x00\x01\x02")
+  let ambiguous = Collation::custom((a, b) => {
+    if a == b"b" || b == b"b" {
+      0
+    } else {
+      a.lexical_compare(b)
+    }
+  })
+  let schema = TableImage::new(h, collations=[
+    (1, Collation::custom((a, b) => a.lexical_compare(b))),
+    (2, ambiguous),
+  ])
+  let empty = Snapshot::new([schema])
+  let populated = Snapshot::new([
+    TableImage::new(h, collations=schema.collations, rows=[
+      [Null, Text(b"same"), Text(b"a")],
+      [Null, Text(b"same"), Text(b"c")],
+    ]),
+  ])
+  let request = branch_log(
+    PatchDelete([Text(b"same"), Text(b"b")]),
+    format=Patchset,
+    pk=h.pk,
+  )
+  assert_eq(
+    replay_error(() => populated.apply(request)),
+    InvalidCollation(table_index=0, column_index=2),
+  )
+  let group = @sqlite_changeset.Changegroup::with_schema(empty)
+  group.add_batch(empty.diff(populated, format=Patchset))
+  assert_eq(cg_reject(group, request).column_index(), Some(2))
+}

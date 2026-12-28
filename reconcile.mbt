@@ -250,8 +250,11 @@ fn Decisions::table(
       if chosen is Some(row) {
         bytes += image_row_bytes(row[:])
       }
-      rows = rows.edit(row => schema.compare_key(key[:], row[:], ti), _ =>
-        chosen)
+      rows = rows.edit(
+        row => schema.compare_key(key[:], row[:], ti),
+        _ => chosen,
+        ambiguous?=schema.ambiguity(ti),
+      )
     }
   }
   { schema, rows, bytes, }
