@@ -2,11 +2,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { constants } from 'node:sqlite'
-import { loadApi } from './oracle.mjs'
+import { withReference } from './native_stream.mjs'
+import { applyOracle } from './apply_oracle.mjs'
 import { capture, database, replay, sameBytes, snapshot, state, transaction } from './sqlite.mjs'
 
 function compile(dir, work) {
@@ -29,19 +30,12 @@ function compile(dir, work) {
   const probe = join(work, 'short_read')
   execFileSync('gcc', [...flags, '-ffunction-sections', '-Wl,--gc-sections',
     join(import.meta.dirname, 'short_read_test.c'), '-o', probe], { stdio: 'inherit' })
-  execFileSync(probe, [join(dir, 'sqlite3.h')], { stdio: 'inherit' })
+  execFileSync(probe, { stdio: 'inherit' })
   execFileSync('gcc', [
     ...flags, join(import.meta.dirname, 'sqlite_ref.c'), join(dir, 'sqlite3.c'),
     '-pthread', '-ldl', '-lm', '-o', exe
   ], { stdio: 'inherit' })
-  return (op, inputs) => {
-    const files = inputs.map((bytes, i) => {
-      const path = join(work, String(i))
-      writeFileSync(path, bytes)
-      return path
-    })
-    return execFileSync(exe, [op, ...files], { stdio: 'pipe', maxBuffer: 16 * 1024 * 1024 })
-  }
+  return exe
 }
 
 const schema = 'CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, w BLOB, x REAL, y INTEGER);'
@@ -80,12 +74,12 @@ function* cases() {
   }
 }
 
-function compare(api, native) {
+async function compare(api, native) {
   let inversions = 0
   let chains = 0
-  function invert(t, label) {
+  async function invert(t, label) {
     const result = api.codec(t, false)
-    sameBytes(result.inverse, native('invert', [t]), label + ' inverse')
+    sameBytes(result.inverse, await native('invert', [t]), label + ' inverse')
     inversions++
     return result
   }
@@ -98,44 +92,47 @@ function compare(api, native) {
     for (const [i, { t, p }] of packets.entries()) {
       const label = name + ' step ' + i
       assert(t.length && p.length, label)
-      sameBytes(invert(t, label).patch, p, label + ' projection')
+      sameBytes((await invert(t, label)).patch, p, label + ' projection')
     }
     for (const kind of ['t', 'p']) {
       const label = name + ' group ' + kind
       const inputs = packets.map(pair => pair[kind])
       const output = api.group(inputs, kind === 'p')
-      sameBytes(output, native('group', inputs), label)
-      const undo = kind === 't' ? { before, inverse: invert(output, label).inverse } : undefined
+      sameBytes(output, await native('group', inputs), label)
+      const undo = kind === 't' ? { before, inverse: (await invert(output, label)).inverse } : undefined
       replay(setup, output, after, undo)
     }
     chains++
   }
+  assert(inversions >= 86 && chains >= 28, 'missing legacy Session comparisons')
   console.log(`SQLite byte checks passed: invert T=${inversions}, changegroup T=${chains}, P=${chains}`)
+  return { inversions, chainsPerFormat: chains }
 }
 
-function policies(api, native) {
+async function policies(api, native) {
   const i = capture(schema, insert)
   const u = capture(seed, edit)
   const d = capture(seed, del)
   const numeric = 'CREATE TABLE t(k PRIMARY KEY, v TEXT);'
   const integer = capture(numeric, "INSERT INTO t VALUES(1, 'A')")
   const real = capture(numeric, "INSERT INTO t VALUES(1.0, 'A')")
-  assert.throws(() => native('invert', [i.p]), /invert failed with SQLite 11\b/)
-  assert.throws(() => native('group', [i.t, u.p]), /group failed with SQLite 1\b/)
+  await assert.rejects(native('invert', [i.p]), /invert failed with SQLite 11\b/)
+  await assert.rejects(native('group', [i.t, u.p]), /group failed with SQLite 1\b/)
   // SQLite drops the second incompatible operation. The library reports it.
   for (const kind of ['t', 'p']) {
     for (const [first, next] of [[i, i], [u, i], [d, u], [d, d]]) {
       const inputs = [first[kind], next[kind]]
-      sameBytes(native('group', inputs), first[kind], 'SQLite keeps first')
+      sameBytes(await native('group', inputs), first[kind], 'SQLite keeps first')
       assert.throws(() => api.group(inputs, kind === 'p'), /SequenceConflict/)
     }
     // SQLite's group compares serialized keys. The database and the
     // library treat INTEGER 1 and REAL 1.0 as the same key.
     const duplicate = [integer[kind], real[kind]]
     assert.throws(() => api.group(duplicate, kind === 'p'), /SequenceConflict/)
+    const duplicateGroup = await native('group', duplicate)
     database(numeric, db => {
       const reasons = []
-      const ok = db.applyChangeset(native('group', duplicate), {
+      const ok = db.applyChangeset(duplicateGroup, {
         onConflict(reason) {
           reasons.push(reason)
           return constants.SQLITE_CHANGESET_OMIT
@@ -148,7 +145,7 @@ function policies(api, native) {
     const other = 'INSERT INTO t(id) VALUES(9);'
     const inputs = [i[kind], capture(schema, other)[kind]]
     const grouped = api.group(inputs, kind === 'p')
-    const reference = native('group', inputs)
+    const reference = await native('group', inputs)
     sameBytes(reference, capture(schema, insert + other)[kind], 'SQLite hash order')
     assert.notEqual(Buffer.compare(grouped, reference), 0, 'key ordering')
     const expected = state(seed + other)
@@ -160,26 +157,34 @@ function policies(api, native) {
   const { t } = capture(`CREATE TABLE t(k TEXT PRIMARY KEY COLLATE NOCASE, v TEXT);
     INSERT INTO t VALUES('x','A');`, "UPDATE t SET k='X', v='B'")
   const inverse = api.codec(t, false).inverse
-  const reference = native('invert', [t])
+  const reference = await native('invert', [t])
   // With BINARY collation both spellings coexist. This separately records
   // the DELETE and the old-key-only UPDATE emitted by the C inverter.
   const expected = capture(`CREATE TABLE t(k TEXT PRIMARY KEY, v TEXT);
     INSERT INTO t VALUES('X','B'), ('x','B');`, "DELETE FROM t WHERE k='X'; UPDATE t SET v='A'")
   sameBytes(reference, expected.t, 'SQLite NOCASE inverse')
   assert.notEqual(Buffer.compare(inverse, reference), 0, 'NOCASE inverse')
-  assert.notEqual(Buffer.compare(native('invert', [reference]), t), 0, 'SQLite drops new key')
+  assert.notEqual(Buffer.compare(await native('invert', [reference]), t), 0, 'SQLite drops new key')
   sameBytes(api.codec(inverse, false).inverse, t, 'NOCASE library double inverse')
   console.log('Separate policy checks passed: sequence conflicts, numeric keys, row order, NOCASE key swap')
 }
 
-assert.equal(process.versions.sqlite, '3.53.4')
-assert.equal(process.argv.length, 3, 'expected a directory with sqlite3.c and sqlite3.h')
-const work = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'sqlite-ref-'))
-try {
-  const native = compile(resolve(process.argv[2]), work)
-  const api = await loadApi()
-  compare(api, native)
-  policies(api, native)
-} finally {
-  rmSync(work, { recursive: true, force: true })
+export async function runNative(api, dir, count = 3000, seed = 39) {
+  const work = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'sqlite-ref-'))
+  try {
+    return await withReference(compile(resolve(dir), work), async native => {
+      const legacy = await compare(api, native)
+      await policies(api, native)
+      return { legacy, ...await applyOracle(api, native, count, seed) }
+    })
+  } finally {
+    rmSync(work, { recursive: true, force: true, maxRetries: 3 })
+  }
+}
+
+if (import.meta.main) {
+  const { environment, loadApi } = await import('./oracle.mjs')
+  assert.equal(process.argv.length, 3, 'expected a directory with sqlite3.c and sqlite3.h')
+  console.log(JSON.stringify(environment()))
+  console.log(JSON.stringify(await runNative(await loadApi(), process.argv[2])))
 }
