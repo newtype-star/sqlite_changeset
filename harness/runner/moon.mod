@@ -1,7 +1,7 @@
 name = "newtype-star/session_oracle"
 
-version = "0.1.0"
+version = "0.2.0"
 
 import {
-  "newtype-star/sqlite_changeset@0.1.0",
+  "newtype-star/sqlite_changeset@0.2.0",
 }

@@ -112,6 +112,16 @@ pub struct ChangegroupStats {
 }
 pub impl Show for ChangegroupStats
 
+type Collation
+pub fn Collation::binary() -> Self
+pub fn Collation::compare(Self, BytesView, BytesView) -> Int32
+pub fn Collation::custom((BytesView, BytesView) -> Int32) -> Self
+pub fn Collation::nocase() -> Self
+pub fn Collation::rtrim() -> Self
+pub impl Eq for Collation
+pub impl Show for Collation
+pub impl @debug.Debug for Collation
+
 #derive(Eq, @debug.Debug)
 pub struct Conflict {
   kind : ConflictKind
