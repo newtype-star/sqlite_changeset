@@ -326,6 +326,9 @@ pub impl Show for Op
 type Snapshot
 #as_free_fn
 pub fn Snapshot::apply(Self, Batch, filter? : (Bytes) -> Bool raise, on_conflict? : (ApplyConflict) -> ApplyAction raise, limits? : Limits) -> ApplyResult raise ReplayError
+#as_free_fn(diff_tables)
+pub fn Snapshot::diff(Self, Self, format? : Format, limits? : Limits) -> Batch raise ReplayError
+pub fn Snapshot::invert(Self, Batch, limits? : Limits) -> Batch raise ReplayError
 pub fn Snapshot::new(Array[TableImage], limits? : Limits, max_rows? : Int32) -> Self raise ReplayError
 pub fn Snapshot::tables(Self) -> Array[TableImage]
 pub impl Eq for Snapshot
