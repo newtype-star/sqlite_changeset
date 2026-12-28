@@ -10,11 +10,17 @@ pub fn kept_rows() -> Int32
 
 pub fn merge(Bytes, Bytes, String, Bool) -> Bytes
 
+pub fn prepare_snapshot(String, Int32) -> Unit
+
 pub fn probe(Bytes, Bytes, Bool, Int32, Int32, Int32, Int32) -> String
 
 pub fn replay(Bytes) -> Bytes
 
 pub fn retain(Int32, Bytes, Int32) -> Unit
+
+pub fn retain_snapshot(Bool) -> Unit
+
+pub fn snapshot_stats() -> String
 
 // Errors
 
