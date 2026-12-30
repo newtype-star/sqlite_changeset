@@ -2,6 +2,8 @@
 
 Read a SQLite Session log, replay it against an immutable snapshot and resolve offline edits one conflict at a time. The library is pure MoonBit. It needs only MoonBit core and runs on Wasm, Wasm GC, JavaScript and native targets.
 
+[Live conflict workbench](https://newtype-star.github.io/sqlite_changeset/) · [Package docs on mooncakes.io](https://mooncakes.io/docs/newtype-star/sqlite_changeset)
+
 ## Resolve two offline edits
 
 Two people start with note 7, titled `Draft`. Both change its title and priority. Only the local editor changes its cover. Keep the local title, take the remote priority and let the independent cover edit through.
@@ -57,7 +59,15 @@ Each `Conflict` indexes `local_diff` and `remote_diff`, the two normalized chang
 
 ## Try it
 
-Use MoonBit 1.0 RC3 (`59b6157b9`). For local development, put this library and your application in a [MoonBit workspace](https://docs.moonbitlang.com/en/latest/toolchain/moon/workspace.html). Import `"newtype-star/sqlite_changeset@0.2.0"` in the application's `moon.mod` and `"newtype-star/sqlite_changeset"` in its `moon.pkg`. The default alias is `@sqlite_changeset`.
+From your application directory, install the package from mooncakes.io.
+
+```sh
+moon add newtype-star/sqlite_changeset
+```
+
+Add `"newtype-star/sqlite_changeset"` to the `import` block in `moon.pkg`. The default alias is `@sqlite_changeset`.
+
+To use a local checkout, put this library and your application in a [MoonBit workspace](https://docs.moonbitlang.com/en/latest/toolchain/moon/workspace.html) and import `"newtype-star/sqlite_changeset@0.2.0"` in the application's `moon.mod`. Use MoonBit 1.0 RC3 (`59b6157b9`).
 
 Run the following in a source checkout. The Node examples require `node:sqlite` with Session and preupdate support. CI uses Node 24.22.1. No npm packages are required.
 

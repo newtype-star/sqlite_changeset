@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — 2026-12-28
+## 0.2.0 — 2026-12-31
 
 - Add immutable table snapshots and ordered replay with table filters, per-record conflict handling, atomic rollback and explicit state limits.
 - Match keys with exact INTEGER/REAL comparison and BINARY, ASCII NOCASE, RTRIM or custom text rules. Detect invalid comparisons during indexed operations.
