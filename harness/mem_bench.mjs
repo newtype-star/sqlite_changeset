@@ -1,7 +1,11 @@
-// Post-GC retained heap, not process RSS or peak allocation. Use one fresh
-// V8 heap per operation and compile the shared JS library just once.
+// Compile once, then use a fresh V8 heap per operation and size. Heap and
+// arrayBuffers are post-GC deltas. RSS is sampled independently. maxRSS is
+// the process high-water mark in bytes, including setup and warm-up.
+// node --expose-gc harness/mem_bench.mjs --suite snapshot --rows 1000 --rounds 3
+// Omit --rows for 1k / 10k / 100k. The default suite is the original codec.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { setImmediate as tick } from 'node:timers/promises'
@@ -9,17 +13,28 @@ import { loadApi } from './oracle.mjs'
 
 assert.equal(typeof global.gc, 'function', 'run node --expose-gc harness/mem_bench.mjs')
 const { values } = parseArgs({ options: {
-  rows: { type: 'string', default: '200000' },
+  suite: { type: 'string', default: 'codec' },
+  rows: { type: 'string' },
   rounds: { type: 'string', default: '7' },
   chunk: { type: 'string', default: '4096' }
 } })
-const rows = Number(values.rows)
+const { suite } = values
+assert(['codec', 'snapshot'].includes(suite), 'expected --suite codec|snapshot')
+const sizes = values.rows !== undefined ? [Number(values.rows)]
+  : suite === 'codec' ? [200000] : [1000, 10000, 100000]
 const rounds = Number(values.rounds)
 const chunk = Number(values.chunk)
-assert(Number.isInteger(rows) && rows > 0 && rows <= 230000, 'input must fit the default 16 MiB limit')
+for (const n of sizes) {
+  assert(Number.isInteger(n))
+  if (suite === 'codec') assert(n > 0 && n <= 230000, 'input must fit the default 16 MiB limit')
+  else assert(n >= 100 && n <= 100000, 'snapshot requires 100..100000 rows')
+}
 assert(Number.isInteger(rounds) && rounds > 0 && rounds <= 1000)
 assert(Number.isInteger(chunk) && chunk > 0 && chunk < 2 ** 31)
-const modes = ['decode', 'summarize', 'stream']
+const modes = suite === 'codec' ? ['decode', 'summarize', 'stream'] : [
+  'build', 'apply-sparse', 'apply-dense', 'rollback', 'diff-equal',
+  'diff-sparse', 'diff-replace', 'custom', 'reconcile'
+]
 const empty = new Uint8Array()
 
 // One T table with INTEGER primary key, 32-byte TEXT and 24-byte BLOB.
@@ -52,51 +67,113 @@ function median(arr) {
   return (a[Math.floor((a.length - 1) / 2)] + a[Math.floor(a.length / 2)]) / 2
 }
 
-async function child(name, artifact) {
-  const lib = await import(artifact)
+function codecProbe(lib, name, rows) {
   const mode = 1 + modes.indexOf(name)
-  assert(mode > 0)
   const data = packet(rows)
   const warm = packet(Math.min(rows, 8192))
   for (let i = 0; i < 6; i++) lib.retain(mode, warm, chunk)
   lib.retain(mode, data, chunk)
   assert.equal(lib.keptRows(), rows)
+  return {
+    units: rows,
+    bytes: data.byteLength,
+    retain(keep) { lib.retain(keep ? mode : 0, keep ? data : empty, chunk) },
+    check(keep) {
+      assert.equal(lib.keptRows(), keep ? rows : 0)
+      assert.equal(data.byteLength, 7 + 71 * rows)
+    }
+  }
+}
+
+function snapshotProbe(lib, name, rows) {
+  const sparse = ['apply-sparse', 'diff-sparse', 'custom'].includes(name)
+  const units = name === 'reconcile' ? Math.floor(rows / 100) : sparse ? 10 : rows
+  lib.prepareSnapshot(name, Math.min(rows, 1000))
+  for (let i = 0; i < 6; i++) lib.retainSnapshot(true)
+  lib.prepareSnapshot(name, rows)
+  lib.retainSnapshot(true)
+  return {
+    units,
+    retain: lib.retainSnapshot,
+    inspect() {
+      const stats = JSON.parse(lib.snapshotStats())
+      const { inputBytes, buildCmp, runCmp, result } = stats
+      if (name === 'custom') assert(buildCmp > 0 && runCmp > 0)
+      else assert.deepEqual([buildCmp, runCmp], [0, 0])
+      if (name === 'build') {
+        assert.equal(result.rows, rows)
+      } else if (name === 'rollback') {
+        assert.equal(result.unchanged, rows)
+        assert.equal(result.failedAt, rows - 1)
+      } else if (name.startsWith('diff-')) {
+        const pairs = name === 'diff-replace' ? rows : 0
+        assert.deepEqual([result.deletes, result.inserts, result.updates],
+          [pairs, pairs, sparse ? 10 : 0])
+        assert.equal(result.outputBytes === 0, name === 'diff-equal')
+      } else {
+        assert.equal(result.updates, units)
+        assert.equal(result.conflicts, name === 'reconcile' ? units : 0)
+        if (name === 'reconcile') assert(result.outputBytes > 0)
+      }
+      assert.equal(inputBytes === 0, name === 'build' || name.startsWith('diff-'))
+      return stats
+    }
+  }
+}
+
+async function child(name, rows, artifact) {
+  assert(modes.includes(name) && sizes.includes(rows))
+  const lib = await import(artifact)
+  const probe = suite === 'codec' ? codecProbe(lib, name, rows) : snapshotProbe(lib, name, rows)
   const samples = []
   for (let i = 0; i < rounds; i++) {
-    lib.retain(0, empty, chunk)
-    assert.equal(lib.keptRows(), 0)
+    probe.retain(false)
+    probe.check?.(false)
     const before = await memory()
     const start = performance.now()
-    lib.retain(mode, data, chunk)
+    probe.retain(true)
     const ms = performance.now() - start
     const after = await memory()
-    assert.equal(lib.keptRows(), rows, 'result was not retained')
-    assert.equal(data.byteLength, 7 + 71 * rows)
+    probe.check?.(true)
     samples.push({
-      ms: +ms.toFixed(3),
+      ms: +ms.toFixed(6),
       heapUsed: after.heapUsed - before.heapUsed,
       arrayBuffers: after.arrayBuffers - before.arrayBuffers,
-      MiBps: +(1000 * data.byteLength / (1024 * 1024 * ms)).toFixed(2)
+      rss: after.rss,
+      rssDelta: after.rss - before.rss,
+      maxRSS: process.resourceUsage().maxRSS * 1024,
+      unitsPerSecond: Math.round(1000 * probe.units / ms),
+      ...(probe.bytes && { MiBps: +(1000 * probe.bytes / (1024 * 1024 * ms)).toFixed(2) })
     })
   }
   const summary = Object.fromEntries(Object.keys(samples[0]).map(k =>
-    [k, +median(samples.map(x => x[k])).toFixed(3)]))
-  console.log(JSON.stringify({ name, median: summary, samples }))
+    [k, +median(samples.map(x => x[k])).toFixed(6)]))
+  const peakRSS = samples.at(-1).maxRSS
+  console.log(JSON.stringify({
+    name, rows, units: probe.units, ...probe.inspect?.(), peakRSS, median: summary, samples
+  }))
 }
 
 if (process.env.SESSION_BENCH_CHILD) {
-  await child(process.env.SESSION_BENCH_CHILD, process.env.SESSION_BENCH_ARTIFACT)
+  await child(process.env.SESSION_BENCH_CHILD, Number(process.env.SESSION_BENCH_ROWS),
+    process.env.SESSION_BENCH_ARTIFACT)
 } else {
   const { artifact } = await loadApi()
-  console.log(JSON.stringify({ node: process.version, rows, bytes: 7 + 71 * rows, chunk, rounds }))
-  for (const name of modes) {
+  const info = suite === 'codec' ? { rows: sizes[0], bytes: 7 + 71 * sizes[0], chunk } : { sizes }
+  console.log(JSON.stringify({
+    node: process.version, platform: process.platform, arch: process.arch, suite,
+    runnerBytes: statSync(new URL(artifact)).size, ...info, rounds
+  }))
+  for (const rows of sizes) for (const name of modes) {
     const line = execFileSync(process.execPath,
       ['--expose-gc', fileURLToPath(import.meta.url), ...process.argv.slice(2)],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: {
-        ...process.env, SESSION_BENCH_CHILD: name, SESSION_BENCH_ARTIFACT: artifact
+        ...process.env, SESSION_BENCH_CHILD: name, SESSION_BENCH_ROWS: String(rows),
+        SESSION_BENCH_ARTIFACT: artifact
       } })
     const result = JSON.parse(line)
     assert.equal(result.name, name)
+    assert.equal(result.rows, rows)
     assert.equal(result.samples.length, rounds)
     console.log(JSON.stringify(result))
   }

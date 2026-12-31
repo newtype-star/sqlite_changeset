@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { database, samples } from "./samples.mjs";
+import { aliasesDatabase, database, samples } from "./samples.mjs";
 
 const output = execFileSync("moon", [
   "build", ".", "--target", "js", "--release", "--deny-warn", "--frozen", "--output-json",
@@ -25,8 +25,9 @@ function apply(response) {
 }
 
 // Exercise the same JS exports as the offline page before replacing its engine.
-for (const list of Object.values(samples)) {
+for (const [mode, list] of Object.entries(samples)) {
   for (const [, ...inputs] of list) {
+    if (mode === "workbench") inputs.shift();
     for (const hex of inputs) assert.equal(inspect(hex).bytes, hex.length / 2);
   }
 }
@@ -56,6 +57,36 @@ assert.ok(blocked.result.error);
 assert.deepEqual(apply(combine(samples.merge[0], "local")), ["Field guide", 2, "4C45"]);
 assert.deepEqual(apply(combine(samples.merge[0], "remote")), ["Atlas", 2, "4C45"]);
 assert.deepEqual(apply(combine(samples.merge[1], "abort")), ["Field guide", 2, "00FF"]);
+
+for (const [i, [, base, left, right]] of samples.workbench.entries()) {
+  const pending = JSON.parse(globalThis.openWorkbench(i, base, bytes(left), bytes(right), "auto"));
+  assert.equal(pending.error, undefined);
+  assert.equal(pending.pending, [3, 2, 3, 0][i]);
+  const actions = pending.conflicts.map(({ key }, index) => [key, ["local", "remote", "base"][index]]);
+  const result = JSON.parse(globalThis.resolveWorkbench(i, JSON.stringify(actions)));
+  assert.equal(result.pending, 0, result.error);
+  assert.equal(result.changeset === null, i === 2);
+  for (const hex of [result.changeset, result.patchset]) {
+    if (hex === null) continue;
+    const db = i === 1 ? aliasesDatabase() : database();
+    try {
+      assert.equal(db.applyChangeset(bytes(hex)), true);
+      if (i === 1) {
+        const row = db.prepare("SELECT k, v FROM aliases").get();
+        assert.deepEqual(Object.values(row), ["GUIDE", "Atlas"]);
+      } else {
+        const rows = db.prepare("SELECT id,title,priority,hex(cover) FROM notes ORDER BY id").all();
+        assert.deepEqual(rows.map(Object.values), [
+          [7, "Field guide", i === 3 ? 2 : 4, i === 3 ? "00FF" : "4C45"],
+          [12, "Archive", 3, ""],
+        ]);
+      }
+    } finally {
+      db.close();
+    }
+  }
+}
+globalThis.forgetWorkbench();
 
 const data = JSON.stringify({ sqlite: process.versions.sqlite, samples });
 writeFileSync(new URL("engine.js", import.meta.url),

@@ -1,6 +1,151 @@
 # sqlite_changeset
 
-Inspect SQLite Session logs, combine consecutive transactions and merge offline edits in pure MoonBit. No database handle, native binding or I/O is required.
+Read a SQLite Session log, replay it against an immutable snapshot and resolve offline edits one conflict at a time. The library is pure MoonBit. It needs only MoonBit core and runs on Wasm, Wasm GC, JavaScript and native targets.
+
+[Live conflict workbench](https://newtype-star.github.io/sqlite_changeset/) · [Package docs on mooncakes.io](https://mooncakes.io/docs/newtype-star/sqlite_changeset)
+
+## Resolve two offline edits
+
+Two people start with note 7, titled `Draft`. Both change its title and priority. Only the local editor changes its cover. Keep the local title, take the remote priority and let the independent cover edit through.
+
+```moonbit check
+///|
+test "send each replica the delta from its own state" {
+  let h = @sqlite_changeset.Table::new("notes", column_count=4, pk_order=[0])
+  fn image(
+    title : Bytes,
+    priority : Int64,
+    cover : Bytes,
+  ) -> @sqlite_changeset.Snapshot raise @sqlite_changeset.ReplayError {
+    @sqlite_changeset.Snapshot::new([
+      @sqlite_changeset.TableImage::new(
+        h,
+        rows=[[Integer(7), Text(title), Integer(priority), Blob(cover)]],
+        integer_pk=true,
+        not_null=[1],
+      ),
+    ])
+  }
+  let base = image(b"Draft", 1, b"\x00\xff")
+  let left = image(b"Field guide", 2, b"LE")
+  let remote = image(b"Atlas", 4, b"\x00\xff")
+  // If the logs came from SQLite, use decode(bytes) for each instead.
+  let lhs = base.diff(left)
+  let rhs = base.diff(remote)
+  let review = base.reconcile(lhs, rhs)
+  assert_eq(review.pending, 2)
+  assert_eq(review.from_base, None)
+
+  let result = base.reconcile(lhs, rhs, decide=(table, issue) => {
+    assert_eq(table, b"notes")
+    match issue.column_index {
+      Some(1) => Local
+      Some(2) => Remote
+      _ => Pending
+    }
+  })
+  guard result.from_base is Some(packet) else { fail("unresolved") }
+  let merged = image(b"Field guide", 4, b"LE")
+  assert_eq(result.preview, merged)
+  assert_eq(base.apply(packet).snapshot, merged)
+  assert_eq(left.apply(left.diff(merged)).snapshot, merged)
+  assert_eq(remote.apply(remote.diff(merged)).snapshot, merged)
+}
+```
+
+**Match each packet to its starting state.** `from_base` belongs on an unchanged copy of the common baseline. For an edited replica, encode `result.local_state.diff(result.preview)` or its remote counterpart. Check that the file still matches the expected starting state inside a write transaction. A successful SQLite apply alone does not establish that you reached the intended state.
+
+Each `Conflict` indexes `local_diff` and `remote_diff`, the two normalized changesets. `Local`, `Remote` and `KeepBase` select a value. `Pending` shows the baseline value and withholds the packet. A decision can select a whole row, an entire primary-key tuple or one non-key column. When the last decision fits the state and output budgets, `from_base` is present even if its encoded length is zero.
+
+## Try it
+
+From your application directory, install the package from mooncakes.io.
+
+```sh
+moon add newtype-star/sqlite_changeset
+```
+
+Add `"newtype-star/sqlite_changeset"` to the `import` block in `moon.pkg`. The default alias is `@sqlite_changeset`.
+
+To use a local checkout, put this library and your application in a [MoonBit workspace](https://docs.moonbitlang.com/en/latest/toolchain/moon/workspace.html) and import `"newtype-star/sqlite_changeset@0.2.0"` in the application's `moon.mod`. Use MoonBit 1.0 RC3 (`59b6157b9`).
+
+Run the following in a source checkout. The Node examples require `node:sqlite` with Session and preupdate support. CI uses Node 24.22.1. No npm packages are required.
+
+```sh
+moon test --target wasm --release --frozen --deny-warn
+moon run cmd/demo --target wasm-gc --release --frozen --deny-warn
+node examples/dual_sync/run.mjs
+node examples/inspector/build.mjs
+node examples/inspector/test_ui.mjs
+```
+
+- **Two real databases.** `examples/dual_sync` records changesets and patchsets in separate SQLite files. It checks mixed decisions, a NOCASE key replacement, a failed commit, retry and zero-byte replay. The target is also constructed independently in SQL.
+- **Offline workbench.** Open `examples/inspector/index.html` after building. In **Choose by column & row**, pick Local for C1, Remote for C2 and Keep base for the second row. The page replays the encoded downloads before offering them. It can also inspect one packet, compose transactions or compare branches without a snapshot. Inputs stay in the tab. Use synthetic data in public demos.
+- **Source archive.** The distributed library includes tests and documentation. The demo, both examples and the verification harness live in the source checkout.
+
+## Match rows without losing stored values
+
+A changeset (T) includes old non-key values. A patchset (P) omits them. **A patchset cannot authenticate the branch baseline.** Its update and delete keys are locators. In strict branch replay, T old slots must match the stored values exactly. Ordinary `apply` compares old non-keys using their column rules.
+
+```moonbit check
+///|
+test "compare text logically but persist a new spelling exactly" {
+  let h = @sqlite_changeset.Table::new("t", column_count=2, pk_order=[0])
+  let nocase = @sqlite_changeset.Collation::nocase()
+  assert_eq(nocase.compare(b"A", b"a"), 0)
+  fn state(
+    key : Bytes,
+  ) -> @sqlite_changeset.Snapshot raise @sqlite_changeset.ReplayError {
+    @sqlite_changeset.Snapshot::new([
+      @sqlite_changeset.TableImage::new(h, rows=[[Text(key), Integer(1)]], collations=[
+        (0, nocase),
+      ]),
+    ])
+  }
+  let before = state(b"A")
+  let after = state(b"a")
+  let delta = @sqlite_changeset.diff_tables(before, after)
+  let replay = @sqlite_changeset.apply(before, delta)
+  assert_eq((replay.deletes, replay.inserts), (1, 1))
+  assert_eq(replay.snapshot, after)
+  assert_eq(after.apply(before.invert(delta)).snapshot, before)
+  assert_eq(before.diff(after, format=Patchset), delta.to_patchset())
+}
+```
+
+A SQLite UPDATE uses its key to find a row. To store another spelling or another numeric representation at the same logical key, the diff emits an adjacent DELETE and INSERT. A T UPDATE with explicit new keys and non-key writes still locates the **old** key and ignores those new keys. A single native Session can record a self-conflicting INSERT and UPDATE for a NOCASE spelling edit. Resolve it in `apply` and diff from the original base, or diff against the independently verified final image.
+
+## Replay conflicts in order
+
+```moonbit check
+///|
+test "inspect the current row before replacing stale data" {
+  let h = @sqlite_changeset.Table::new("t", column_count=3, pk_order=[0])
+  let base = @sqlite_changeset.Snapshot::new([
+    @sqlite_changeset.TableImage::new(h, rows=[[Integer(1), Text(b"X"), Null]]),
+  ])
+  // SQLite 3.53.4 recorded a change from A to B, leaving column 2 alone.
+  let input = @sqlite_changeset.decode(
+    b"\x54\x03\x01\x00\x00t\x00\x17\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x03\x01A\x00\x00\x03\x01B\x00",
+  )
+  let result = base.apply(input, on_conflict=event => {
+    if event.kind == Data &&
+      event.column_index == Some(1) &&
+      event.current == Some([Integer(1), Text(b"X"), Null]) {
+      Replace
+    } else {
+      Abort
+    }
+  })
+  assert_eq((result.updates, result.replaced, result.conflicts), (1, 1, 1))
+  assert_eq(result.snapshot.tables()[0].rows, [[Integer(1), Text(b"B"), Null]])
+  assert_eq(base.tables()[0].rows[0][1], Text(b"X"))
+}
+```
+
+The default is `Abort`. `Omit` skips one record. `Replace` is allowed for `Data` and `KeyConflict`. A forced write that violates a required column produces a separate `Constraint` event. Choosing `Omit` there preserves the prior row. Failed calls publish no partial state. See [the replay contract](docs/compatibility.md#ordered-replay) for deliberate differences from SQLite.
+
+## Compose transactions without a snapshot
 
 Start with `t(id INTEGER PRIMARY KEY, v TEXT, w BLOB)` and row `(1, 'A', x'007F')`. One replica edits `v` twice, A → B → C. Another changes `w`. First combine the two consecutive edits with `Changegroup`. Then merge that result with the independent edit.
 
@@ -53,37 +198,26 @@ Pass the output of `merged.batch.encode()` to SQLite once, on the original datab
 
 ## Where it fits
 
-The first two links point to the specific MoonBit source revisions compared here. T denotes a changeset and P denotes a patchset.
+The first two links identify the source revisions used for comparison.
 
 | Project | Input | Result |
 | --- | --- | --- |
 | [mizchi/litestream](https://github.com/mizchi/sqlike/blob/6b38e2f0f882e1198766ef70e03b1747eb5b58f1/packages/litestream/src/protocol.mbt#L126-L215) | A T packet | Decoded changes as JSON text |
 | [mizchi/sqlike](https://github.com/mizchi/sqlike/blob/6b38e2f0f882e1198766ef70e03b1747eb5b58f1/packages/sqlike/src/full/changeset.mbt#L49-L153) | Two sqlike snapshots | A T diff for binary sync |
-| `newtype-star/sqlite_changeset` | T or P bytes, chunks or typed records | A typed model, encoded packet, stream of events, summary or branch merge |
-
-## Try it
-
-Use MoonBit 1.0 RC3 (`59b6157b9`). The library imports only MoonBit core. From this checkout, run the MoonBit demo or build the optional offline [inspector](https://github.com/newtype-star/sqlite_changeset/blob/main/examples/inspector/README.md) with Node 24.22.1. The demo projects the first edit above from 27 to 22 bytes, discarding one old value.
-
-```sh
-moon test --target wasm --frozen --deny-warn
-moon run cmd/demo --target wasm-gc --release --frozen
-node examples/inspector/build.mjs
-node examples/inspector/test_ui.mjs
-```
-
-Open `examples/inspector/index.html` directly. Inspect a file, compose two transactions or compare two branches. Everything stays on the device. Use synthetic packets for public demos because the inspector shows row values.
-
-For a local dependency, put the checkout and your application in a [MoonBit workspace](https://docs.moonbitlang.com/en/latest/toolchain/moon/workspace.html). Add `"newtype-star/sqlite_changeset@0.1.0"` to the application's `moon.mod` import block. Once published, `moon add newtype-star/sqlite_changeset` resolves it from Mooncakes. In either case add `"newtype-star/sqlite_changeset"` to the `moon.pkg` imports. The default alias is `@sqlite_changeset`.
+| `newtype-star/sqlite_changeset` | T or P bytes, chunks or typed records | Typed records, streaming events, immutable snapshots, per-conflict choices and binary corrections |
 
 ## Choose the operation
 
 | Need | Package functions | Methods and constructors |
 | --- | --- | --- |
+| Describe a table and its text order | — | `TableImage::new`, `Collation::binary`, `nocase`, `rtrim`, `custom`, `compare` |
+| Materialize or export a baseline | — | `Snapshot::new`, `Snapshot::tables` |
+| Replay, diff or undo from a baseline | `apply`, `diff_tables` | `Snapshot::apply`, `Snapshot::diff`, `Snapshot::invert` |
+| Decide conflicts from the same base | — | `Snapshot::reconcile` |
 | Inspect a packet or model | `detect_format`, `decode`, `summarize` | `Batch::lint`, `Batch::summarize` |
 | Build and transform | `encode`, `invert`, `to_patchset` (also exported as functions) | `Batch::new`, `Batch::encode`, `Batch::invert`, `Batch::to_patchset`, `Batch::filter_tables`, `Batch::concat`, `Batch::detach` |
 | Read records incrementally | `visit` | `StreamDecoder::new`, `StreamDecoder::push`, `StreamDecoder::finish` |
-| Compose transactions in order | — | `Changegroup::new`, `Changegroup::add_bytes`, `Changegroup::add_batch`, `Changegroup::output`, `Changegroup::encode`, `Changegroup::stats` |
+| Compose transactions in order | — | `Changegroup::new`, `Changegroup::with_schema`, `Changegroup::add_bytes`, `Changegroup::add_batch`, `Changegroup::output`, `Changegroup::encode`, `Changegroup::stats` |
 | Compare or merge branches | `analyze_conflicts`, `merge_three_way` | — |
 
 - `summarize(bytes)` counts source bytes. `Batch::summarize` measures canonical encoding. `Batch::concat` preserves group boundaries. `Changegroup` combines records by key and keeps the previous state on failure.
@@ -135,44 +269,25 @@ test "handle a short packet without logging data" {
 
 `Batch` equality and display use the format and tables. `Batch::lint` drops source notes outside the current table, row or column bounds. After replacing or reordering records, construct a new `Batch` to discard old source offsets.
 
-Normalize sequential packets before rollback. A duplicate group warning is a useful signal. A log cannot describe every database constraint, collation or side effect. Read the [compatibility notes](docs/compatibility.md) for key representation changes, NOCASE, generated columns, signed zero and differences from the SQLite C changegroup.
+Use `base.invert(t)` for the net rollback of consecutive changesets with an exact starting image. Normalize sequential packets before using `Batch::invert`. A duplicate group warning is a useful signal. A log cannot describe every database constraint, collation or side effect. Read the [compatibility notes](docs/compatibility.md) for key representation changes, NOCASE, generated columns, signed zero and differences from the SQLite C changegroup.
 
 ## Verification
 
-Local release tests passed on all four targets under WSL Linux with GCC 15.2.0, and on wasm, wasm-gc and JS under Windows x64. Each target passed 86 tests, including the three examples above, and printed the same demo output. All 275 binary commands produced identical results on all four. These are local results. The [workflow](https://github.com/newtype-star/sqlite_changeset/blob/main/.github/workflows/ci.yml) runs the gates on Linux.
+The local test matrix covers Wasm, Wasm GC and JS on Windows x64, plus the same three and native GCC on openKylin under WSL. Each target runs 147 tests, including all six examples on this page. The four runners agree byte for byte on 425 framed commands.
 
-| Check | Observed with seed 39 |
+| Check | Seed 39 or fixed fixtures |
 | --- | --- |
-| SQLite 3.53.4 differential | 3,000 distinct T packets and matching P packets, plus 12 boundary cases |
-| Sequential transactions | 2,000 chains of 2–6 steps, 8,000 transactions, both formats replayed and merged T rolled back |
-| Concurrent edits | 330 branch pairs across 11 scenarios, both formats and three policies, plus 12 fixed pairs with normalized coordinates |
-| Streaming | 37 bytewise inputs, 16 known faults, 256 randomly split packets and 256 truncated counterparts |
-| Robustness | 10,000 deterministic perturbations and 1,125 prefixes in each of Compatible and Strict, 10/10 logic mutations detected |
-| Native SQLite C reference | 142 byte comparisons passed, covering 86 inversions, 28 T and 28 P compositions within shared semantics |
-| Instrumented library | 1,495/1,506 points (99.27%) on wasm, excluding the separately executed demo |
+| SQLite 3.53.4 codec | 3,000 distinct T packets and matching P packets, plus 12 boundaries |
+| C `sqlite3changeset_apply_v2` | 3,000 distinct baseline/log pairs, 500 per stratum. Compare typed states, callbacks, counts and rollback |
+| Separate native and library expectations | 68 fixed cases, including delayed constraints, rowid affinity, explicit keys and self-conflicting NOCASE logs |
+| Replay of generated deltas | 36 independent forks and 540 C applications, plus two signed-zero replays |
+| Sequential transactions | 2,000 chains, 8,000 transactions, both formats |
+| Concurrent edits without an image | 330 pairs across 11 scenarios and 12 fixed pairs |
+| Streaming and robustness | 37 bytewise inputs, 16 faults, 256 random splits and truncations, 10,000 perturbations, 1,125 prefixes per mode |
+| Original C byte checks | 86 inversions and 28 compositions per format |
+| Regression gates | 29/29 logic mutations detected. Wasm covered 2,468/2,479 production points (99.56%) |
 
-A separate Windows run with seed `20261227` passed 10,000 distinct changesets and corresponding patchsets, 5,000 chains (20,000 transactions), 1,100 branch pairs, 512 randomly chunked packets with matching truncations and 50,000 perturbations. The failure reducer also preserved the requested `InvalidTag` while removing superfluous bytes. See the [exact commands](https://github.com/newtype-star/sqlite_changeset/blob/main/harness/README.md#extended-run) to reproduce it.
-
-### Performance snapshot
-
-Mean elapsed time for a complete 1,000-row operation on a Core Ultra 5 225H, release mode.
-
-| Operation | wasm | wasm-gc | js | native |
-| --- | ---: | ---: | ---: | ---: |
-| Decode T | 393.35 µs | 147.46 µs | 277.83 µs | 257.96 µs |
-| Summarize T | 421.18 µs | 155.07 µs | 236.42 µs | 156.29 µs |
-| Stream T at 4 KiB | 431.10 µs | 172.35 µs | 341.01 µs | 292.83 µs |
-| Merge disjoint updates | 1.70 ms | 533.11 µs | 1.14 ms | 1.27 ms |
-
-Node 24.22.1, 200,000 INSERTs, 14,200,007 input bytes. Median of seven rounds with one result retained per process. The input is already live. GC deltas are noisy and do not measure peak memory.
-
-| Operation | Additional heap after GC | Throughput |
-| --- | ---: | ---: |
-| Decode | 90,118,488 B | 148.18 MiB/s |
-| Summarize | 12,072 B | 222.65 MiB/s |
-| Stream and consume | 17,264 B | 182.61 MiB/s |
-
-See [all 12 benchmarks and methodology](docs/benchmarks.md), the [verification commands](https://github.com/newtype-star/sqlite_changeset/blob/main/harness/README.md) and the [generated interface](pkg.generated.mbti).
+A second seed (`20261228`) exercised 12,000 additional C replay cases. The [compatibility notes](docs/compatibility.md) describe the generated domain, fixed counterexamples and error coordinates. See [benchmarks](docs/benchmarks.md) for 1k, 10k and 100k rows, comparison counts, heap retention and process memory. In a source checkout, `harness/README.md` gives the commands to rerun each check.
 
 ## License
 

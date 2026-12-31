@@ -64,46 +64,74 @@ fn observed(n : Int64) -> Int32 {
 }
 
 ///|
+/// Validate the same Compatible header before reading a batch or image.
+fn validate_header(
+  table : Table,
+  ti : Int32,
+  limits : Limits,
+  prior : Int64,
+  prior_tables~ : Int32 = 0,
+) -> (Array[Int32], Int64) raise SessionError {
+  if ti >= limits.max_tables - prior_tables {
+    raise session_error(
+      LimitExceeded(
+        Tables,
+        limits.max_tables,
+        observed(prior_tables.to_int64() + ti.to_int64() + 1L),
+      ),
+      table_index=ti,
+    )
+  }
+  let width = table.column_count()
+  if width == 0 || width > 32767 {
+    raise session_error(InvalidColumns, table_index=ti)
+  }
+  if width > limits.max_columns {
+    raise session_error(
+      LimitExceeded(Columns, limits.max_columns, width),
+      table_index=ti,
+    )
+  }
+  let keys = table.pk_columns()
+  if keys.is_empty() || keys.length() > 255 {
+    raise session_error(InvalidPrimaryKey, table_index=ti)
+  }
+  let total = prior + header_size(table)
+  if total > limits.max_bytes.to_int64() {
+    raise session_error(
+      LimitExceeded(TotalBytes, limits.max_bytes, observed(total)),
+      table_index=ti,
+    )
+  }
+  if table.raw_name.find(b"\x00") is Some(_) {
+    raise session_error(InvalidName, table_index=ti)
+  }
+  (keys, total)
+}
+
+///|
 /// All input models, including caller-created mutable arrays, take this
 /// path before encoding, transforming or entering a changegroup.
 fn validate_batch(
   batch : Batch,
   limits : Limits,
+  prior_bytes~ : Int32 = 0,
+  prior_cells~ : Int32 = 0,
+  prior_tables~ : Int32 = 0,
 ) -> (Int32, Int32) raise SessionError {
   limits.validate()
-  let mut total = 0L
-  let mut cells = 0
+  let mut total = prior_bytes.to_int64()
+  let mut cells = prior_cells
   for ti, table in batch.tables {
-    if ti >= limits.max_tables {
-      raise session_error(
-        LimitExceeded(Tables, limits.max_tables, ti + 1),
-        table_index=ti,
-      )
-    }
+    let (keys, header_end) = validate_header(
+      table,
+      ti,
+      limits,
+      total,
+      prior_tables~,
+    )
+    total = header_end
     let width = table.column_count()
-    if width == 0 || width > 32767 {
-      raise session_error(InvalidColumns, table_index=ti)
-    }
-    if width > limits.max_columns {
-      raise session_error(
-        LimitExceeded(Columns, limits.max_columns, width),
-        table_index=ti,
-      )
-    }
-    let keys = table.pk_columns()
-    if keys.is_empty() || keys.length() > 255 {
-      raise session_error(InvalidPrimaryKey, table_index=ti)
-    }
-    total += header_size(table)
-    if total > limits.max_bytes.to_int64() {
-      raise session_error(
-        LimitExceeded(TotalBytes, limits.max_bytes, observed(total)),
-        table_index=ti,
-      )
-    }
-    if table.raw_name.find(b"\x00") is Some(_) {
-      raise session_error(InvalidName, table_index=ti)
-    }
     for ri, change in table.changes {
       let (first, second) : (Array[Cell], Array[Cell]?) = match
         (batch.format, change.op) {

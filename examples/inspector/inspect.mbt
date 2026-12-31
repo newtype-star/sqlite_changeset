@@ -39,12 +39,29 @@ fn cell(value : @cs.Cell) -> Json {
 ///|
 /// Normalized key replacements occupy two records. Check every key component
 /// before pairing them, while Int64 and REAL bits are still available.
-fn replacement(table : @cs.Table, before : Array[@cs.Cell], i : Int32) -> Bool {
+fn compare_cell(a : @cs.Cell, b : @cs.Cell, rule : @cs.Collation) -> Int32 {
+  match (a, b) {
+    (Text(x), Text(y)) => rule.compare(x, y)
+    _ => a.compare_storage(b)
+  }
+}
+
+///|
+fn replacement(
+  table : @cs.Table,
+  before : Array[@cs.Cell],
+  i : Int32,
+  rules? : Array[@cs.Collation],
+) -> Bool {
   guard i + 1 < table.changes.length() else { return false }
   guard table.changes[i + 1].op is Insert(after) else { return false }
   let mut changed = false
   for col in table.pk_columns() {
-    if before[col].compare_storage(after[col]) != 0 {
+    let rule = match rules {
+      None => @cs.Collation::binary()
+      Some(rules) => rules[col]
+    }
+    if compare_cell(before[col], after[col], rule) != 0 {
       return false
     }
     if before[col] != after[col] {
@@ -81,17 +98,19 @@ fn row(table : @cs.Table, i : Int32, change : @cs.Change) -> Json {
 }
 
 ///|
+fn table_name(table : @cs.Table) -> String {
+  match table.name_utf8() {
+    Some(text) => Json::string(text).stringify()
+    None => "x'\{@hex.encode(table.raw_name)}'"
+  }
+}
+
+///|
 fn tables(batch : @cs.Batch) -> Array[Json] {
   batch.tables.map(table => {
-    let name = match table.name_utf8() {
-      Some(text) => Json::string(text).stringify()
-      None => "x'\{@hex.encode(table.raw_name)}'"
-    }
-    {
-      "name": name,
-      "pk": table.pk.to_array().map(byte => byte.to_int()),
-      "rows": table.changes.mapi((i, change) => row(table, i, change)),
-    }
+    "name": table_name(table),
+    "pk": table.pk.to_array().map(byte => byte.to_int()),
+    "rows": table.changes.mapi((i, change) => row(table, i, change)),
   })
 }
 
@@ -112,31 +131,36 @@ fn warning(item : @cs.LintWarning) -> String {
 }
 
 ///|
-let too_many : Json = {
-  "error": "Preview limit exceeded (128 changes per input).",
+fn format_hint(hint : String) -> @cs.Format? raise Failure {
+  match hint {
+    "auto" => None
+    "T" => Some(Changeset)
+    "P" => Some(Patchset)
+    _ => raise Failure("Unknown Session format.")
+  }
 }
 
 ///|
 fn preview(
   bytes : Bytes,
-  empty_format~ : @cs.Format = Changeset,
-) -> (@cs.Batch, @cs.Summary)? raise @cs.SessionError {
-  let limits = budget(1)
-  let s = @cs.summarize(bytes, limits~)
-  if s.changes > 128 {
-    return None
+  format? : @cs.Format,
+  scale~ : Int32 = 1,
+) -> (@cs.Batch, @cs.Summary) raise {
+  let limits = budget(scale)
+  let s = @cs.summarize(bytes, format?, limits~)
+  if s.changes > 128 * scale {
+    raise Failure("Preview limit exceeded (\{128 * scale} changes per input).")
   }
-  let batch = if bytes.is_empty() {
-    @cs.Batch::new(empty_format, [])
-  } else {
-    @cs.decode(bytes, limits~)
-  }
-  Some((batch, s))
+  (@cs.decode(bytes, format?, limits~), s)
 }
 
 ///|
-fn inspect_bytes(bytes : Bytes) -> Json raise @cs.SessionError {
-  guard preview(bytes) is Some((batch, s)) else { return too_many }
+fn inspect_bytes(bytes : Bytes, hint : String, paired : Bool) -> Json raise {
+  let (batch, s) = preview(
+    bytes,
+    format?=format_hint(hint),
+    scale=if paired { 1 } else { 2 },
+  )
   let patch = match batch.format {
     Changeset => Json::string(@hex.encode(batch.to_patchset().encode()))
     Patchset => Json::null()
@@ -159,7 +183,13 @@ fn inspect_bytes(bytes : Bytes) -> Json raise @cs.SessionError {
 ///|
 #export_name("inspectSession")
 pub fn inspect_session(bytes : Bytes) -> String {
-  let response : Json = inspect_bytes(bytes) catch {
+  inspect_input(bytes, "auto", false)
+}
+
+///|
+#export_name("inspectInput")
+pub fn inspect_input(bytes : Bytes, hint : String, paired : Bool) -> String {
+  let response : Json = inspect_bytes(bytes, hint, paired) catch {
     e => { "error": Show::to_string(e) }
   }
   response.stringify()
@@ -204,15 +234,14 @@ fn combine(
   first : Bytes,
   second : Bytes,
   mode : String,
-) -> Json raise @cs.SessionError {
-  // Empty input has no format header. Use the other branch if available.
-  let empty_format = @cs.detect_format(second).unwrap_or(Changeset)
-  guard preview(first, empty_format~) is Some((ours, _)) else {
-    return too_many
+  hint : String,
+) -> Json raise {
+  let format = match format_hint(hint) {
+    None if first.is_empty() => @cs.detect_format(second)
+    other => other
   }
-  guard preview(second, empty_format=ours.format) is Some((remote, _)) else {
-    return too_many
-  }
+  let (ours, _) = preview(first, format?)
+  let (remote, _) = preview(second, format=ours.format)
   let limits = budget(2)
   let left = @cs.Changegroup::new(limits~)
   left.add_batch(ours)
@@ -253,7 +282,18 @@ fn combine(
 ///|
 #export_name("combineSessions")
 pub fn combine_sessions(first : Bytes, second : Bytes, mode : String) -> String {
-  let response : Json = combine(first, second, mode) catch {
+  combine_inputs(first, second, mode, "auto")
+}
+
+///|
+#export_name("combineInputs")
+pub fn combine_inputs(
+  first : Bytes,
+  second : Bytes,
+  mode : String,
+  hint : String,
+) -> String {
+  let response : Json = combine(first, second, mode, hint) catch {
     e => { "error": Show::to_string(e) }
   }
   response.stringify()

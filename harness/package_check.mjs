@@ -2,10 +2,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
-const { values: { native } } = parseArgs({ options: { native: { type: 'boolean' } } });
+const { values: { native, archive } } = parseArgs({ options: {
+  native: { type: 'boolean' }, archive: { type: 'string' }
+} });
 const root = resolve(import.meta.dirname, '..');
 const manifest = readFileSync(join(root, 'moon.mod'), 'utf8');
 const version = manifest.match(/^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"/m)?.[1];
@@ -53,6 +56,60 @@ with zipfile.ZipFile(archive) as z:
 // SQLite 3.53.4 changed t(id=1).v from A to B without touching column w.
 const consumer = String.raw`
 ///|
+pub fn replace_spelling() -> Bool raise {
+  let h = @cs.Table::new("t", column_count=2, pk_order=[0])
+  let rules = [(0, @cs.Collation::nocase())]
+  let b = @cs.Snapshot::new([
+    @cs.TableImage::new(h, rows=[[Text(b"A"), Integer(1)]], collations=rules),
+  ])
+  let a = @cs.Snapshot::new([
+    @cs.TableImage::new(h, rows=[[Text(b"a"), Integer(1)]], collations=rules),
+  ])
+  let delta = @cs.diff_tables(b, a)
+  let result = @cs.apply(b, delta)
+  result.inserts == 1 && result.deletes == 1 && result.snapshot == a &&
+    a.apply(b.invert(delta)).snapshot == b
+}
+
+///|
+fn verify_snapshot() -> Unit raise {
+  assert_true(replace_spelling())
+  let binary = @cs.Collation::binary()
+  assert_eq(binary.compare(b"A", b"a"), -1)
+  let custom = @cs.Collation::custom((x,y) => binary.compare(x,y))
+  assert_eq(custom.compare(b"b", b"a"), 1)
+  let header = @cs.Table::new("items", column_count=2, pk_order=[0])
+  fn state(n : Int32) -> @cs.Snapshot raise @cs.ReplayError {
+    @cs.Snapshot::new([
+      @cs.TableImage::new(header, rows=[[Text(b"a "), Integer(n.to_int64())]],
+        not_null=[0,1], collations=[(0,@cs.Collation::rtrim()),(1,custom)]),
+    ])
+  }
+  let b = state(0)
+  let left = state(1)
+  let right = state(2)
+  let lhs = b.diff(left)
+  let rhs = b.diff(right)
+  let open_result = b.reconcile(lhs, rhs)
+  assert_eq(open_result.pending, 1)
+  assert_eq(open_result.from_base, None)
+  let resolved = b.reconcile(lhs, rhs, decide=(name, c) => {
+    assert_eq(name, b"items")
+    assert_eq(c.column_index, Some(1))
+    Remote
+  })
+  assert_eq(resolved.local_diff, lhs)
+  assert_eq(resolved.remote_diff, rhs)
+  assert_eq(resolved.from_base, Some(rhs))
+  assert_eq(resolved.preview, right)
+  assert_eq(resolved.preview.tables()[0].not_null, [1])
+  let g = @cs.Changegroup::with_schema(b)
+  g.add_batch(lhs)
+  g.add_batch(left.diff(resolved.preview))
+  assert_eq(b.apply(g.output()).snapshot, right)
+}
+
+///|
 fn verify() -> Unit raise {
   let bytes = b"\x54\x03\x01\x00\x00t\x00\x17\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x03\x01A\x00\x00\x03\x01B\x00"
   let inverse = b"\x54\x03\x01\x00\x00t\x00\x17\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x03\x01B\x00\x00\x03\x01A\x00"
@@ -78,6 +135,7 @@ fn verify() -> Unit raise {
   assert_eq(combined.encode(), bytes)
   let merged = @cs.merge_three_way(combined, lhs, policy=AbortOnConflict)
   assert_eq(merged.batch.encode(), bytes)
+  verify_snapshot()
 }
 
 ///|
@@ -94,42 +152,44 @@ fn main {
 }
 `;
 
-const build = process.env.RUNNER_TEMP || join(root, '_build');
+const build = process.env.RUNNER_TEMP || tmpdir();
 mkdirSync(build, { recursive: true });
 assert(lstatSync(build).isDirectory());
 const scratch = mkdtempSync(join(build, 'pc-'));
 assert.equal(dirname(realpathSync(scratch)), realpathSync(build));
 try {
-  // A fresh target directory prevents a stale archive from passing the test.
-  execFileSync('moon', ['package', '--frozen', '--list', '--target-dir', scratch],
-    { cwd: root, stdio: 'inherit' });
-  const zip = join(scratch, 'publish', `newtype-star-sqlite_changeset-${version}.zip`);
-  const python = process.platform === 'win32' ? 'python' : 'python3';
-  execFileSync(python, ['-I', '-B', '-c', unpack, zip, join(scratch, 'lib')],
-    { cwd: root, stdio: 'inherit' });
-
-  // RC3 resolves a versioned import locally through a workspace. Both members
-  // live in this empty sandbox, and every build runs with dependency sync off.
-  const library = join(scratch, 'lib');
-  for (const command of ['check', 'test']) {
-    execFileSync('moon', [command, '.', '--target', 'wasm', '--frozen', '--deny-warn'],
-      { cwd: library, stdio: 'inherit' });
+  // Either build into a new directory, or check the actual delivery archive.
+  if (!archive) {
+    execFileSync('moon', ['package', '--frozen', '--list', '--target-dir', scratch],
+      { cwd: root, stdio: 'inherit' });
   }
-  const client = join(scratch, 'client');
-  mkdirSync(client);
-  writeFileSync(join(scratch, 'moon.work'), 'members = ["./lib", "./client"]\n');
-  writeFileSync(join(client, 'moon.mod'), `name = "example/consumer"
+  const zip = archive ? resolve(archive)
+    : join(scratch, 'publish', `newtype-star-sqlite_changeset-${version}.zip`);
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  for (const target of ['wasm', 'wasm-gc', 'js', 'native']) {
+    const dir = join(scratch, 'test-' + target);
+    mkdirSync(dir);
+    const library = join(dir, 'lib');
+    const client = join(dir, 'client');
+    const flags = ['.', '--target', target, '--frozen', '--release', '--deny-warn'];
+    const checkOnly = target === 'native' && !native;
+    console.log(`Library on ${target} (${checkOnly ? 'check only' : 'check/build/test'})`);
+    execFileSync(python, ['-I', '-B', '-c', unpack, zip, library],
+      { cwd: root, stdio: 'inherit' });
+    for (const command of checkOnly ? ['check'] : ['check', 'build', 'test']) {
+      execFileSync('moon', [command, ...flags], { cwd: library, stdio: 'inherit' });
+    }
+    // Add the downstream only after testing the standalone archive.
+    mkdirSync(client);
+    writeFileSync(join(dir, 'moon.work'), 'members = ["./lib", "./client"]\n');
+    writeFileSync(join(client, 'moon.mod'), `name = "example/consumer"
 version = "0.1.0"
 import { "newtype-star/sqlite_changeset@${version}", }
 `);
-  writeFileSync(join(client, 'moon.pkg'), `import { "newtype-star/sqlite_changeset" @cs, }
+    writeFileSync(join(client, 'moon.pkg'), `import { "newtype-star/sqlite_changeset" @cs, }
 pkgtype(kind: "executable")
 `);
-  writeFileSync(join(client, 'main.mbt'), consumer);
-
-  for (const target of ['wasm', 'wasm-gc', 'js', 'native']) {
-    const flags = ['.', '--target', target, '--frozen', '--release', '--deny-warn'];
-    const checkOnly = target === 'native' && !native;
+    writeFileSync(join(client, 'main.mbt'), consumer);
     console.log(`Consumer on ${target} (${checkOnly ? 'check only' : 'check/build/test/run'})`);
     execFileSync('moon', ['check', ...flags], { cwd: client, stdio: 'inherit' });
     if (checkOnly) continue;

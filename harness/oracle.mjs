@@ -9,6 +9,8 @@ import { database, capture } from './sqlite.mjs'
 import { diff, changegroup, conflict } from './scenarios.mjs'
 import { stream, fuzz, shrink } from './robustness.mjs'
 import { cross } from './cross.mjs'
+import { frames } from './cross_snapshot.mjs'
+export { frames }
 
 const cwd = join(import.meta.dirname, 'runner')
 let loaded
@@ -28,19 +30,6 @@ export function environment() {
     assert.equal(pair.p[0], 0x50)
     return { node: process.version, sqlite: version, source, flags }
   })
-}
-
-export function frames(packets) {
-  const out = new Uint8Array(packets.reduce((n, packet) => n + 4 + packet.length, 0))
-  const view = new DataView(out.buffer)
-  let at = 0
-  for (const p of packets) {
-    assert(p instanceof Uint8Array)
-    view.setUint32(at, p.length)
-    out.set(p, at + 4)
-    at += 4 + p.length
-  }
-  return out
 }
 
 const text = new TextDecoder('utf-8', { fatal: true })
@@ -112,19 +101,24 @@ async function main() {
     allowPositionals: true,
     options: { seed: { type: 'string' }, cases: { type: 'string' },
       hex: { type: 'string' }, error: { type: 'string' }, strict: { type: 'boolean' },
-      native: { type: 'boolean' } }
+      native: { type: 'boolean' }, sqlite: { type: 'string' } }
   })
   const [suite] = positionals
-  const suites = { diff, changegroup, conflict, stream, fuzz, shrink, cross }
+  const suites = { diff, changegroup, conflict, stream, fuzz, shrink, cross,
+    async apply(api, count, seed) {
+      assert(values.sqlite, 'apply requires --sqlite /path/to/sqlite-amalgamation-3530400')
+      const { runNative } = await import('./native_ref.mjs')
+      return runNative(api, values.sqlite, count, seed)
+    } }
   assert(positionals.length === 1 && Object.hasOwn(suites, suite),
-    'usage: node harness/oracle.mjs diff|changegroup|conflict|stream|fuzz|shrink|cross [--seed N] [--cases N] [--native]')
+    'usage: node harness/oracle.mjs diff|changegroup|conflict|stream|fuzz|shrink|cross|apply [--seed N] [--cases N] [--native] [--sqlite DIR]')
   const seed = positive(values.seed, 39)
   const cases = values.cases ? positive(values.cases) : undefined
   console.log(JSON.stringify(environment()))
   const api = await loadApi()
   const start = performance.now()
   const result = suite === 'cross' ? cross(api, frames, seed, values.native)
-    : suite === 'shrink' ? shrink(api, values) : suites[suite](api, cases, seed)
+    : suite === 'shrink' ? shrink(api, values) : await suites[suite](api, cases, seed)
   console.log(JSON.stringify({ suite, ...result, elapsedMs: Math.round(performance.now() - start) }))
 }
 

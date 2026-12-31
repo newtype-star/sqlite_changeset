@@ -39,14 +39,17 @@ priv struct GroupTable {
   columns : Array[Int32]
   index : Map[Bytes, Int32]
   rows : Map[Int32, GroupRow]
+  logical : RowTree[GroupLocator]
 }
 
 ///|
 /// Accumulates consecutive transactions in one format. Table names use
-/// ASCII case folding. Text and blob keys use byte equality.
+/// ASCII case folding. Text keys use byte equality unless with_schema
+/// supplies another collation.
 #derive(Eq, @debug.Debug)
 struct Changegroup {
   limits : Limits
+  schemas : Map[Bytes, ImageSchema]?
   tables : Map[Bytes, GroupTable]
   mut format : Format?
   mut counts : ChangegroupStats
@@ -67,6 +70,7 @@ pub impl Show for Changegroup with fn output(self, logger) {
 pub fn Changegroup::new(limits~ : Limits = Limits::default()) -> Changegroup {
   {
     limits,
+    schemas: None,
     tables: Map([]),
     format: None,
     counts: {
@@ -286,13 +290,20 @@ fn[K : Hash + Eq, V] GroupDelta::commit(self : GroupDelta[K, V]) -> Unit {
 ///|
 priv struct GroupEdit {
   table : GroupTable
+  schema : ImageSchema?
+  mut first_group : Int32?
   index : GroupDelta[Bytes, Int32]
   rows : GroupDelta[Int32, GroupRow]
+  mut logical : RowTree[GroupLocator]
   mut extra_records : Int32
 }
 
 ///|
-fn GroupEdit::new(previous : GroupTable?, input : Table) -> GroupEdit {
+fn GroupEdit::new(
+  previous : GroupTable?,
+  input : Table,
+  schema : ImageSchema?,
+) -> GroupEdit {
   let table = match previous {
     Some(t) => t
     None =>
@@ -302,10 +313,14 @@ fn GroupEdit::new(previous : GroupTable?, input : Table) -> GroupEdit {
         columns: input.pk_columns(),
         index: Map([]),
         rows: Map([]),
+        logical: Empty,
       }
   }
   {
     table,
+    schema,
+    first_group: None,
+    logical: table.logical,
     extra_records: 0,
     index: {
       base: table.index,
@@ -345,17 +360,57 @@ fn Changegroup::accumulate(
   let mut cancellations = before.cancellations
   for table_index, input in batch.tables {
     let name = fold_name(input.raw_name)
+    let schema = match self.schemas {
+      None => None
+      Some(schemas) => {
+        guard schemas.get(name) is Some(s) else {
+          raise session_error(SchemaMismatch, table_index~)
+        }
+        if first_pk_mismatch(input.pk, s.pk) is Some(col) {
+          raise session_error(SchemaMismatch, table_index~, column_index=col)
+        }
+        Some(s)
+      }
+    }
     let edit = edits.get_or_init(name, () => {
-      GroupEdit::new(self.tables.get(name), input)
+      GroupEdit::new(self.tables.get(name), input, schema)
     })
     if first_pk_mismatch(input.pk, edit.table.pk) is Some(col) {
       raise session_error(SchemaMismatch, table_index~, column_index=col)
     }
+    if edit.first_group is None && !input.changes.is_empty() {
+      edit.first_group = Some(table_index)
+    }
     for change_index, row in input.changes {
-      if edit.add(input, row.detach(), ordinal, table_index, change_index) {
+      let incoming = row.detach()
+      let cancelled = match schema {
+        Some(s) =>
+          edit.add_scoped(
+            s, input, incoming, ordinal, table_index, change_index,
+          )
+        None =>
+          edit.add(
+            input,
+            incoming,
+            ordinal,
+            table_index,
+            change_index,
+            row_key(input, incoming, columns=edit.table.columns),
+          )
+      }
+      if cancelled {
         cancellations += 1
       }
       ordinal += 1
+    }
+  }
+  // Repeated groups may address just one table. Audit each final root
+  // exactly once, while every staged edit can still be discarded.
+  for _, edit in edits {
+    if edit.schema is Some(s) && edit.first_group is Some(ti) {
+      s.audit(edit.logical, ti, item => item.key, compact=true) catch {
+        e => raise s.group_error(e, ti, None)
+      }
     }
   }
   // From here on all operations are infallible. Previous row arrays have
@@ -370,7 +425,7 @@ fn Changegroup::accumulate(
     output_changes += edit.extra_records
     edit.index.commit()
     edit.rows.commit()
-    self.tables[name] = edit.table
+    self.tables[name] = { ..edit.table, logical: edit.logical, }
     if !edit.table.rows.is_empty() {
       output_tables += 1
       output_changes += edit.table.rows.length()
@@ -398,9 +453,9 @@ fn GroupEdit::add(
   ordinal : Int32,
   table_index : Int32,
   change_index : Int32,
+  key : Bytes,
 ) -> Bool raise SessionError {
   let columns = self.table.columns
-  let key = row_key(table, incoming, columns~)
   let (id, prior) = match self.index.get(key) {
     Some(found) => (found, self.rows.get(found))
     None => (ordinal, None)
@@ -445,7 +500,9 @@ fn GroupEdit::add(
             None
           }
         (PatchDelete(keys), Insert(new)) => {
-          let mut replaced = false
+          // A compact P locator does not certify the spelling, type or
+          // zero sign of the row it removed, even when it equals new[col].
+          let mut replaced = self.schema is Some(s) && s.may_alias(keys)
           for i, col in columns {
             if keys[i] != new[col] {
               replaced = true
@@ -461,7 +518,7 @@ fn GroupEdit::add(
         (_, Update(..) | PatchUpdate(_)) => row.replacement
         _ => None
       }
-      match compose_ops(table.pk, row, incoming.op) {
+      match compose_ops(table.pk, row, incoming.op, replacement is Some(_)) {
         Err(_) => raise conflict(columns[0])
         Ok(None) => {
           self.index.put(key, None)
@@ -506,7 +563,12 @@ fn GroupEdit::add(
 ///|
 /// The second record belongs to this add and provides scratch arrays.
 /// A missing result cancels the pair. A malformed sequence is a conflict.
-fn compose_ops(pk : Bytes, first : GroupRow, second : Op) -> Result[Op?, Unit] {
+fn compose_ops(
+  pk : Bytes,
+  first : GroupRow,
+  second : Op,
+  keep_pair : Bool,
+) -> Result[Op?, Unit] {
   match (first.change.op, second) {
     (Insert(a), Update(new=b, ..)) => {
       fill_undefined(b, a)
@@ -543,7 +605,7 @@ fn compose_ops(pk : Bytes, first : GroupRow, second : Op) -> Result[Op?, Unit] {
     // SQLite 3.53.4 sessionChangeMerge keeps the entire new record here.
     (PatchDelete(keys), Insert(row)) =>
       // A key-only P UPDATE is rejected by sqlite3changeset_apply.
-      if keys == row {
+      if keys == row && !keep_pair {
         Ok(None)
       } else {
         Ok(Some(PatchUpdate(row)))

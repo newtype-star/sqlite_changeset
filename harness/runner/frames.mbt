@@ -38,6 +38,7 @@ pub fn execute(code : Byte, data : BytesView) -> Bytes {
       }
       merge(data[4:second], data[second + 4:], policy, patch)
     }
+    7 | 8 | 9 | 10 => snapshot_command(op, data, patch)
     _ => abort("unknown harness command")
   }
 }

@@ -55,8 +55,8 @@ jobs:
           # Same archive layout and bundling as https://cli.moonbitlang.com/install/unix.sh
           host=https://cli.moonbitlang.com
           version=1.0.0-rc3%2B59b6157b9
-          curl -fsSL --retry 3 "$host/binaries/$version/moonbit-linux-x86_64.tar.gz" -o sdk.tar.gz
-          curl -fsSL --retry 3 "$host/cores/core-$version.tar.gz" -o core.tar.gz
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 "$host/binaries/$version/moonbit-linux-x86_64.tar.gz" -o sdk.tar.gz
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 "$host/cores/core-$version.tar.gz" -o core.tar.gz
           sha256sum --check <<'SHA256'
           578dae6dfa7abb5d2a3e7c5072457daeacfeb0ae025623a987a576d43cc10e74  sdk.tar.gz
           29b5deb23d0deee17dfac59f71a68e74df41d5c6fc3a94a8029a50404c88c5e8  core.tar.gz
@@ -80,9 +80,15 @@ jobs:
         run: |
           moon fmt --check
           moon info --frozen
-          for sub in harness/runner examples/inspector; do
-            (cd "$sub" && moon fmt --check && moon info --target js --frozen)
+          for sub in harness/runner examples/inspector examples/dual_sync; do
+            (
+              cd "$sub"
+              moon fmt --check
+              moon info --target js --frozen
+              moon check --target js --release --deny-warn --frozen
+            )
           done
+          node harness/api_check.mjs
           test ! -L README.md
           test ! -L README.mbt.md
           cmp README.md README.mbt.md
@@ -95,13 +101,13 @@ jobs:
           moon check --target "$TARGET" --release --deny-warn --frozen
           moon build --target "$TARGET" --release --deny-warn --frozen
           moon test --target "$TARGET" --release --deny-warn --frozen
+          moon test README.mbt.md --target "$TARGET" --release --frozen --deny-warn | tee "$RUNNER_TEMP/examples.txt"
+          grep -F 'Total tests: 6, passed: 6, failed: 0' "$RUNNER_TEMP/examples.txt"
           moon run cmd/demo --target "$TARGET" --release --deny-warn --frozen
 
       - name: Generate docs and measure coverage
         if: matrix.target == 'wasm'
         run: |
-          moon test README.mbt.md --target wasm --frozen --deny-warn | tee "$RUNNER_TEMP/examples.txt"
-          grep -F 'Total tests: 3, passed: 3, failed: 0' "$RUNNER_TEMP/examples.txt"
           moon doc --frozen
           moon coverage clean
           moon test --target wasm --enable-coverage --frozen
@@ -113,12 +119,20 @@ jobs:
         run: |
           moon bench codec_bench_test.mbt -i 0-3 --target wasm --release --frozen --deny-warn | tee "$RUNNER_TEMP/bench.txt"
           grep -F 'Total tests: 3, passed: 3, failed: 0' "$RUNNER_TEMP/bench.txt"
+          moon bench snapshot_bench_test.mbt -i 0 --target wasm --release --frozen --deny-warn --no-parallelize | tee "$RUNNER_TEMP/snapshot.txt"
+          node harness/perf_report.mjs --target wasm --smoke --input "$RUNNER_TEMP/snapshot.txt"
 
       - name: Build the offline inspector and test its UI
         if: matrix.target == 'js'
         run: |
           node examples/inspector/build.mjs
           node examples/inspector/test_ui.mjs
+          python3 -I -B harness/inspector_archive.py "$RUNNER_TEMP/inspector.zip" --unpack "$RUNNER_TEMP/offline"
+          node examples/inspector/test_ui.mjs "$RUNNER_TEMP/offline"
+
+      - name: Sync two SQLite files and recover from a failed commit
+        if: matrix.target == 'js'
+        run: node examples/dual_sync/run.mjs
 
       - name: Compare with SQLite and exercise the failure reducer
         if: matrix.target == 'js'
@@ -127,6 +141,7 @@ jobs:
             node harness/oracle.mjs "$suite"
           done
           node --expose-gc harness/mem_bench.mjs --rows 20000 --rounds 3
+          node --expose-gc harness/mem_bench.mjs --suite snapshot --rows 1000 --rounds 3
 
       - name: Detect mutations in isolated copies
         if: matrix.target == 'wasm-gc'
@@ -145,7 +160,7 @@ jobs:
         run: |
           (
             cd "$RUNNER_TEMP"
-            curl -fsSL --retry 3 https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip -o sqlite.zip
+            curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip -o sqlite.zip
             echo '1e71ddf93849c6a6ecf58b827c0692073d2dd7ee40196158068f7b29f422e87d  sqlite.zip' | sha256sum --check
             unzip -q sqlite.zip 'sqlite-amalgamation-3530400/sqlite3.[ch]'
           )

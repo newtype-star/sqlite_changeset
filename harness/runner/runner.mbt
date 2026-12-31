@@ -56,7 +56,7 @@ pub fn codec(data : BytesView, patch : Bool) -> Bytes {
 
 ///|
 /// Only harness-generated frames reach this function.
-pub fn length_at(data : BytesView, start : Int32) -> Int32 {
+fn word_at(data : BytesView, start : Int32) -> Int32 {
   guard start >= 0 && data.length() - start >= 4 else {
     abort("short harness frame")
   }
@@ -64,6 +64,12 @@ pub fn length_at(data : BytesView, start : Int32) -> Int32 {
   for i in 0..<4 {
     n = (n << 8) | data[start + i].to_int()
   }
+  n
+}
+
+///|
+pub fn length_at(data : BytesView, start : Int32) -> Int32 {
+  let n = word_at(data, start)
   guard n >= 0 && n <= data.length() - start - 4 else {
     abort("bad harness length")
   }
@@ -97,14 +103,15 @@ pub fn group(packets : BytesView, patch : Bool) -> Bytes {
 }
 
 ///|
-fn decision(item : @cs.Conflict) -> Json {
-  fn index(i : Int32?) -> Json {
-    match i {
-      Some(n) => Json::number(n.to_double())
-      None => Json::null()
-    }
+fn index(i : Int32?) -> Json {
+  match i {
+    Some(n) => Json::number(n.to_double())
+    None => Json::null()
   }
+}
 
+///|
+fn decision(item : @cs.Conflict) -> Json {
   {
     "kind": Show::to_string(item.kind),
     "local": [item.local_table_index, index(item.local_change_index)],

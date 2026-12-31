@@ -1,6 +1,6 @@
 name = "newtype-star/sqlite_changeset"
 
-version = "0.1.0"
+version = "0.2.0"
 
 readme = "README.mbt.md"
 
@@ -14,4 +14,4 @@ preferred_target = "wasm"
 
 supported_targets = "+wasm+wasm-gc+js+native"
 
-description = "Inspect, stream and merge SQLite Session changesets and patchsets in pure MoonBit."
+description = "Inspect, replay, diff and reconcile SQLite Session changesets and patchsets in pure MoonBit."

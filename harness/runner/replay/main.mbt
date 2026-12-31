@@ -1,12 +1,12 @@
 ///|
 /// cross.mjs embeds binary frames in this isolated package for one run.
 /// No source or package is generated in the product module.
-let inputs : Array[Bytes] = []
+let inputs : @buffer.Buffer = @buffer.Buffer()
 
 ///|
 fn main {
-  guard inputs.length() == 1 else { abort("use node harness/oracle.mjs cross") }
-  let data = inputs[0]
+  guard !inputs.is_empty() else { abort("use node harness/oracle.mjs cross") }
+  let data = inputs.to_bytes()
   let mut at = 0
   while at < data.length() {
     let len = @runner.length_at(data, at)
