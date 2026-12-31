@@ -37,6 +37,7 @@ code, .mono { font-family: var(--mono) }
   clip-path: inset(50%); white-space: nowrap;
 }
 .skip:focus { display: block; padding: .75rem 1rem; color: var(--accent) }
+.jump { display: none }
 .wrap { width: min(94%, 1320px); margin-inline: auto }
 .line, .tools, h1, .privacy, .picker, #resolution { display: flex; align-items: center; gap: .65rem }
 .line { justify-content: space-between; flex-wrap: wrap }
@@ -130,6 +131,59 @@ td { font-family: var(--mono) }
 .compare .conflict { color: #804200; background: #fff6df }
 .compare .resolved { color: var(--added); background: #eef8f3 }
 .download { padding-top: 1.25rem; margin-top: 1.4rem; border-top: 1px solid var(--rule) }
+.format, .row-choice { display: flex; align-items: center; gap: .5rem; font-size: .89rem; font-weight: 600 }
+.format select, .choice { padding: .38rem .5rem; font-size: .9rem }
+.workbench #result { container-type: inline-size }
+.workbench textarea { height: 6.3rem; font-size: .86rem }
+.workbench .slot:first-child textarea { height: 7.8rem }
+.workbench details + details { margin-top: .65rem }
+.review-status {
+  background: #edf7f4; color: #18594f; margin-top: 1rem; padding: .75rem 1rem;
+  font-size: .91rem; border-radius: 6px;
+}
+.review-status span { flex: 1 1 16rem }
+.review-status button { background: transparent; padding: .3rem .65rem; border-color: #78a99f }
+.review-group .scroll { margin-top: .55rem; max-height: none }
+.edit-header { margin-top: .75rem }
+.scroll + .edit-header { margin-top: 1.5rem }
+.edit-header .meta { font: .83rem/1.55 var(--mono); overflow-wrap: anywhere }
+.row-choice { color: #7b4100; flex-wrap: wrap }
+.choice { color: var(--ink); cursor: pointer; border-color: var(--accent); background: #f8fdfb }
+.choice:has(option:first-child:checked) { border-color: #b27421; color: #673500; background: #fffaf0 }
+.choice:focus-visible { outline-offset: 1px }
+.review { table-layout: fixed }
+.review th, .review td { min-width: 0; padding: .6rem .55rem; vertical-align: middle }
+.review thead th:first-child { width: 5.6rem }
+.review thead th:last-child { width: 8.9rem }
+.review th:nth-child(5), .review td:nth-child(5) { background: #edf7f4; color: #174d45 }
+.review .disputed > th { box-shadow: inset 3px 0 #d78f26; background: #fff7e8 }
+.review .pk { margin-left: .2rem; font-size: .78rem }
+.review .changed { color: var(--added); font-weight: 650 }
+.review .rule { display: block; color: var(--muted); font: 500 .75rem/1.6 system-ui, sans-serif }
+.review .pick { font-family: system-ui, sans-serif }
+.pick select { width: 100% }
+.auto { color: var(--accent); font-weight: 600; font-size: .86rem }
+.downloads { justify-content: flex-start; margin-top: .85rem }
+.downloads button + button { color: var(--accent); background: white }
+.downloads button + button:hover { background: var(--fill) }
+@container (max-width: 690px) {
+  .review { display: block }
+  .review thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+  .review tbody { display: block }
+  .review tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .review tbody th, .review td { max-width: none; border: none }
+  .review td { display: flex; flex-direction: column; align-items: start; gap: .2rem }
+  .review td[data-state]::before {
+    content: attr(data-state); text-transform: capitalize; font: 600 .8rem/1.25 system-ui, sans-serif;
+    color: var(--muted);
+  }
+  .review tbody th { grid-column: 1 / -1; background: var(--fill) }
+  .review tbody th .rule { display: inline; margin-left: .6rem }
+  .review td.pick { grid-column: 1 / -1; flex-direction: row; align-items: center; gap: .6rem }
+  .review td.pick .rule { flex: none; font-size: .87rem }
+  .review td.pick:not(:has(select)) { padding-top: 0 }
+  .review td.pick .meta { font-size: .8rem }
+}
 footer { color: var(--muted); font-size: .86rem; padding-block: 1rem 2rem }
 @media (max-width: 960px) {
   .inputs, #result { padding: 1.2rem }
@@ -138,9 +192,15 @@ footer { color: var(--muted); font-size: .86rem; padding-block: 1rem 2rem }
   .picker { margin: .4rem 0 0; width: 100% }
 }
 @media (max-width: 760px) {
+  .jump {
+    display: inline-flex; align-items: center; min-height: 44px; font-weight: 600;
+    color: var(--accent); text-underline-offset: .2em;
+  }
   .layout { grid-template-columns: 1fr }
   .inputs { border-right: 0; border-bottom: 1px solid var(--border) }
   #sources:has(.slot + .slot) { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem }
+  .workbench #sources .slot:first-child { grid-column: 1 / -1 }
+  .workbench #sources .slot textarea { height: 4.4rem }
   textarea, .slot:only-child textarea { height: 7.9rem }
   #result { min-height: auto }
 }
@@ -149,15 +209,20 @@ footer { color: var(--muted); font-size: .86rem; padding-block: 1rem 2rem }
   .privacy { font-size: .8rem }
   .inputs, #result { padding: 1rem }
   #sources:has(.slot + .slot) { display: block }
-  #operation { justify-content: space-between }
-  #operation label { padding: .8rem .18rem; font-size: clamp(.78rem, 3.6vw, .95rem) }
+  #operation { display: grid; grid-template-columns: 1fr 1fr }
+  #operation label { padding: .7rem .18rem; font-size: .9rem; text-align: center }
+  #operation label:has(:checked) { background: #e4f3ee }
   .picker select, #resolution select { flex: 1 }
   #resolution { width: 100% }
   .projection { padding: .9rem }
   .projection .line { align-items: flex-start }
   .slot, .group { margin-top: 1rem }
   .tools button, button, select, summary { min-height: 44px }
-  textarea, select { font-size: 16px }
+  textarea, select, .choice, .format select, .workbench textarea { font-size: 16px }
+  .workbench #sources .slot textarea { height: 4.1rem; line-height: 1.35; margin-block: .3rem }
+  .workbench #sources .slot { margin-top: .65rem }
+  .workbench #sources .slot:first-child { margin-top: 0 }
+  .row-choice, .row-choice .choice, .downloads button { width: 100% }
   .slot textarea { margin-top: .3rem }
   th, td { padding: .6rem }
 }
